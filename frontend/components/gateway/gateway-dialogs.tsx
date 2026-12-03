@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react"
 import { toast } from "sonner"
 import {
   CheckCircle2,
@@ -7,6 +8,7 @@ import {
   Search,
   XCircle,
 } from "lucide-react"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -31,8 +33,11 @@ import {
 } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { copyText } from "@/lib/clipboard"
+import { apiFetch } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import type {
+  ChannelAPIKey,
+  ChannelAPIKeyPage,
   GatewayEnsureKeysResult,
   GatewayGroup,
   GatewayKey,
@@ -398,6 +403,152 @@ export function RoutePauseErrorDialog({
           </Button>
           <Button type="button" onClick={onClose}>
             关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/**
+ * 精确重绑路由的上游密钥：从该渠道的完整密钥列表里选一把，只改这条路由。
+ * 用于上游密钥被删除 / 过期后修复绑定，不新建、不修改上游密钥本身。
+ */
+export function RouteKeyBindingDialog({
+  route,
+  onClose,
+  onBound,
+}: {
+  route: Partial<GatewayRoute> | null
+  onClose: () => void
+  onBound: (route: GatewayRoute) => void
+}) {
+  const [keys, setKeys] = useState<ChannelAPIKey[]>([])
+  const [loading, setLoading] = useState(false)
+  const [binding, setBinding] = useState(false)
+  const [selected, setSelected] = useState("")
+  const [error, setError] = useState<string | null>(null)
+  const channelID = Number(route?.source_channel_id) || 0
+
+  useEffect(() => {
+    if (!route?.id || !channelID) {
+      setKeys([])
+      setSelected("")
+      setError(null)
+      return
+    }
+    let cancelled = false
+    setLoading(true)
+    setError(null)
+    setSelected("")
+    apiFetch<ChannelAPIKeyPage>(
+      `/channels/${channelID}/api-keys?page=1&page_size=100`,
+    )
+      .then((page) => {
+        if (cancelled) return
+        setKeys(page.items ?? [])
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setError(e instanceof Error ? e.message : "加载上游密钥失败")
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [route?.id, channelID])
+
+  async function bind() {
+    if (!route?.id || !selected) return
+    setBinding(true)
+    setError(null)
+    try {
+      const updated = await apiFetch<GatewayRoute>(
+        `/gateway/groups/${route.gateway_group_id}/routes/${route.id}/key`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ source_api_key_id: Number(selected) }),
+        },
+      )
+      toast.success("已重新绑定上游密钥")
+      onBound(updated)
+      onClose()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "绑定失败")
+    } finally {
+      setBinding(false)
+    }
+  }
+
+  return (
+    <Dialog
+      open={!!route}
+      onOpenChange={(next) => {
+        if (!next) onClose()
+      }}
+    >
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>重新绑定上游密钥</DialogTitle>
+          <DialogDescription>
+            路由 #{route?.id} · 渠道 #{channelID} · 源分组{" "}
+            {route?.source_group_name || "未指定"}
+            。只更新这条路由的绑定，不会创建、改名或修改上游密钥。
+          </DialogDescription>
+        </DialogHeader>
+        {error ? (
+          <p className="text-sm text-destructive">{error}</p>
+        ) : null}
+        {loading ? (
+          <p className="flex items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" /> 正在读取上游密钥列表…
+          </p>
+        ) : (
+          <div className="space-y-2">
+            <Label>选择该渠道下的密钥（第 1 页，最多 100 条）</Label>
+            <Select value={selected} onValueChange={setSelected}>
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder="选择要绑定的上游密钥" />
+              </SelectTrigger>
+              <SelectContent className="max-h-72">
+                {keys.map((key) => (
+                  <SelectItem key={key.id} value={String(key.id)}>
+                    {key.name || `#${key.id}`} · {key.status}
+                    {key.group_name || key.group
+                      ? ` · ${key.group_name || key.group}`
+                      : ""}
+                  </SelectItem>
+                ))}
+                {keys.length === 0 ? (
+                  <SelectItem value="__empty" disabled>
+                    该渠道暂无可选密钥
+                  </SelectItem>
+                ) : null}
+              </SelectContent>
+            </Select>
+            <p className="text-[11px] leading-5 text-muted-foreground">
+              只能绑定路由源分组下、状态可用且未过期的密钥；服务端会再次校验。
+            </p>
+          </div>
+        )}
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={onClose}
+            disabled={binding}
+          >
+            取消
+          </Button>
+          <Button
+            type="button"
+            onClick={() => void bind()}
+            disabled={binding || loading || !selected}
+          >
+            {binding ? <Loader2 className="size-4 animate-spin" /> : null}
+            确认绑定
           </Button>
         </DialogFooter>
       </DialogContent>
