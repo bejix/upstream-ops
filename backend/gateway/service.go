@@ -32,7 +32,6 @@ type ChannelAPI interface {
 	ListAPIKeys(ctx context.Context, channelID uint, query connector.APIKeyQuery) (*connector.APIKeyPage, error)
 	ListAPIKeyGroups(ctx context.Context, channelID uint) ([]connector.APIKeyGroup, error)
 	CreateAPIKey(ctx context.Context, channelID uint, req connector.APIKeyCreateRequest) (*connector.APIKey, error)
-	UpdateAPIKey(ctx context.Context, channelID uint, keyID int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error)
 	RevealAPIKey(ctx context.Context, channelID uint, keyID int64) (string, error)
 }
 
@@ -63,6 +62,10 @@ type Service struct {
 
 	modelsCacheMu sync.Mutex
 	modelsCache   map[uint]modelsCacheEntry // keyed by group id
+
+	// 按渠道串行 ensure/绑定：稳定密钥名由「渠道 + 源分组」组成，重复创建只可能
+	// 发生在同一渠道内；不同渠道之间仍保留 RouteBatchConcurrency 并发。
+	routeKeyChannelLocks sync.Map // channel id -> *sync.Mutex
 
 	// 源分组列表缓存（ListAPIKeyGroups 远程调用昂贵；列表接口不再实时拉，运行时/保存仍可复用缓存）
 	channelGroupsCacheMu sync.Mutex

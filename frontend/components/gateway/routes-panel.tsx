@@ -203,6 +203,7 @@ type RoutesPanelProps = {
   onLoadProviderOptions: () => void
   onSaveRoutes: () => void
   onEnsureKeys: () => void
+  onRebindKey: (route: Partial<GatewayRoute>) => void
   onClearRoutePause: (routeID?: number) => void
   onShowPauseError: (route: Partial<GatewayRoute>) => void
 }
@@ -223,6 +224,7 @@ export function RoutesPanel({
   onLoadProviderOptions,
   onSaveRoutes,
   onEnsureKeys,
+  onRebindKey,
   onClearRoutePause,
   onShowPauseError,
 }: RoutesPanelProps) {
@@ -684,9 +686,25 @@ export function RoutesPanel({
                         </span>
                       )
                     ) : (
-                      r.source_api_key_name || (
-                        <span className="text-muted-foreground">未确保</span>
-                      )
+                      <div className="flex items-center gap-1.5">
+                        <span className="min-w-0 flex-1 truncate">
+                          {r.source_api_key_name || (
+                            <span className="text-muted-foreground">未确保</span>
+                          )}
+                        </span>
+                        {r.id ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 shrink-0 px-1.5 text-xs"
+                            disabled={busy || !chId}
+                            title="上游密钥被删除或过期时，选择该渠道下的现有密钥重新绑定"
+                            onClick={() => onRebindKey(r)}
+                          >
+                            {r.source_api_key_name ? "重新绑定" : "绑定密钥"}
+                          </Button>
+                        ) : null}
+                      </div>
                     )}
                   </div>
                   {hasRoutePauseError(r) && (
