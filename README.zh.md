@@ -71,6 +71,7 @@ UpstreamOps 主要解决这些痛点：
 - **路由来源**两种：
   - **同步渠道**：绑定已监控的 NewAPI / Sub2API 渠道 + 源分组；可「确保上游密钥」自动创建/复用专用 API Key。
   - **直连渠道（Provider）**：在网关内维护 base URL、API Key、默认计费倍率、鉴权样式与代理开关，无需先做监控渠道。
+- **路由密钥精准绑定**：「确保上游密钥」只为路由绑定各自的密钥，不再改动已有上游密钥（不改名、不改分组、不重置额度和有效期）；路由更换源分组时会清除旧绑定。不同渠道并发补齐，同一渠道内依次绑定。上游密钥被删除或过期时，可在路由行点「重新绑定 / 绑定密钥」，从该渠道现有密钥中选择。
 - 路由调度：源分组倍率换算（raw / ×100 / ÷100 / custom）+ 权重；组级升序/降序；可开启「倍率扫描后自动重排」。
 - 可视化模型映射（A→B、`*` 通配）与模型列表（从上游拉取去重 / 自定义 / auto·manual·hybrid）；支持按路由预览、同步与探测。
 - **协议互转**（含非流式与 SSE 增量）：
@@ -107,6 +108,7 @@ UpstreamOps 主要解决这些痛点：
 - 支持为渠道添加自定义标签和备注，标签可直接用于筛选。
 - 渠道卡片显示登录账号；渠道列表每页显示数量会保存在浏览器中，刷新后保持不变。
 - 支持「仅显示已创建密钥的分组」开关：开启后渠道卡片、分组对话框、倍率面板和倍率变动通知只关注已创建密钥的分组；网关转发和通知设置仍可看到全部分组，本地倍率快照也始终保留全量。
+- 在渠道卡片上点击分组可展开该分组的上游模型：NewAPI 从上游 `/api/pricing` 解析分组 → 模型、分组倍率与阶梯计费；Sub2API 不提供分组与模型的对应关系，会显示说明提示。
 - 删除上游渠道时会自动清理相关快照、倍率、公告、通知冷却和通知日志。
 
 ### 余额与消费监控
@@ -320,7 +322,7 @@ IMAGE_TAG=latest
 生产环境建议锁定具体版本，例如：
 
 ```env
-IMAGE_TAG=v0.0.10
+IMAGE_TAG=v0.0.11
 ```
 
 ## MySQL 部署
@@ -796,6 +798,7 @@ GET /api/channels?page=1&page_size=20
 GET /api/channels?page=1&page_size=-1  (返回全部)
 GET /api/channels?page=1&page_size=20&q=vip&status=healthy&tag=备用&sort=balance&order=desc
 POST /api/channels/:id/clear-login-info
+GET /api/channels/:id/upstream-catalog
 ```
 
 分页模式（带 `page` / `page_size`）支持以下可选参数，不带分页参数的全量列表会忽略它们：
@@ -1086,6 +1089,7 @@ GET/PUT/DELETE /api/gateway/groups/:id
 GET/POST     /api/gateway/groups/:id/keys
 GET/PUT      /api/gateway/groups/:id/routes
 POST         /api/gateway/groups/:id/routes/ensure-keys
+PUT          /api/gateway/groups/:id/routes/:route_id/key
 GET          /api/gateway/groups/:id/models/preview
 POST         /api/gateway/groups/:id/models/sync
 POST         /api/gateway/groups/:id/models/test

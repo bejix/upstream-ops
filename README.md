@@ -67,6 +67,7 @@ UpstreamOps focuses on these problems:
 - **Two route sources**:
   - **Monitored channel**: NewAPI / Sub2API channel + source group; “ensure upstream keys” creates/reuses dedicated source API keys.
   - **Direct provider**: base URL, API key, default billing rate, auth style, and proxy toggle managed inside the gateway (no monitor channel required).
+- **Route key binding**: “ensure upstream keys” binds each route to its own key and never modifies existing upstream keys (no renaming, regrouping, or quota/expiry reset); changing a route's source group clears the old binding. Channels are processed in parallel, and keys within the same channel are bound one at a time. If a bound key is deleted or expires upstream, use **Rebind key** on the route row to pick an existing key from that channel.
 - Scheduling: source-group rate conversion (raw / ×100 / ÷100 / custom) plus weight; group sort direction; optional re-sort after rate scans.
 - Visual model mapping (A→B, `*` wildcard) and model list (pull from upstream with dedupe / custom / auto·manual·hybrid); preview, sync, and probe per route.
 - **Protocol conversion** (JSON and incremental SSE):
@@ -103,6 +104,7 @@ UpstreamOps focuses on these problems:
 - Supports custom tags and notes per channel; tags can be used directly as filters.
 - Channel cards show the login username; the channel list remembers the per-page size in the browser across reloads.
 - Supports a "only show groups with created keys" toggle: when enabled, channel cards, group dialogs, rate panels, and rate-change notifications only cover groups that already have API keys; gateway forwarding and notification settings still see all groups, and local rate snapshots always keep the full set.
+- Click a group on a channel card to expand its upstream models: for NewAPI, the group → model list, group ratio, and tiered pricing are parsed from the upstream `/api/pricing`; Sub2API has no group-to-model mapping and shows a notice instead.
 - Deleting a channel cleans related snapshots, rates, announcements, notification cooldowns, and notification logs.
 
 ### Balance and Spending Monitoring
@@ -306,7 +308,7 @@ IMAGE_TAG=latest
 For production, pin a specific version:
 
 ```env
-IMAGE_TAG=v0.0.10
+IMAGE_TAG=v0.0.11
 ```
 
 ## MySQL Deployment
@@ -915,6 +917,7 @@ GET/PUT/DELETE /api/gateway/groups/:id
 GET/POST     /api/gateway/groups/:id/keys
 GET/PUT      /api/gateway/groups/:id/routes
 POST         /api/gateway/groups/:id/routes/ensure-keys
+PUT          /api/gateway/groups/:id/routes/:route_id/key
 GET          /api/gateway/groups/:id/models/preview
 POST         /api/gateway/groups/:id/models/sync
 POST         /api/gateway/groups/:id/models/test
@@ -983,6 +986,7 @@ GET /api/channels?page=1&page_size=20
 GET /api/channels?page=1&page_size=-1
 GET /api/channels?page=1&page_size=20&q=vip&status=healthy&tag=backup&sort=balance&order=desc
 POST /api/channels/:id/clear-login-info
+GET /api/channels/:id/upstream-catalog
 ```
 
 Paged mode (with `page` / `page_size`) accepts these optional parameters; the unpaged full list ignores them:
