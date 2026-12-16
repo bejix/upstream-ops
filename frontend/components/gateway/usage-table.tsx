@@ -1042,6 +1042,11 @@ function TokenCell({ u }: { u: GatewayUsageLog }) {
                     1h
                   </span>
                 )}
+                {(u.cache_creation_12h_tokens ?? 0) > 0 && (
+                  <span className="ml-1 rounded bg-orange-100 px-1 text-[10px] text-orange-600 ring-1 ring-inset ring-orange-200 dark:bg-orange-500/20 dark:text-orange-400">
+                    12h {formatTokens(u.cache_creation_12h_tokens)}
+                  </span>
+                )}
               </span>
             )}
           </div>
@@ -1099,6 +1104,12 @@ function TokenCell({ u }: { u: GatewayUsageLog }) {
   )
 }
 
+/** USD/token → $/MTok，最多 4 位小数 */
+function perMTok(v: number | undefined): string {
+  if (!v) return "0"
+  return String(Number((v * 1e6).toFixed(4)))
+}
+
 function CostCell({ u }: { u: GatewayUsageLog }) {
   const standard = u.total_cost || 0
   const actual = u.actual_cost || 0
@@ -1144,6 +1155,34 @@ function CostCell({ u }: { u: GatewayUsageLog }) {
               <div className="flex justify-between gap-6">
                 <span className="text-muted-foreground">缓存读取</span>
                 <span>{money6(u.cache_read_cost)}</span>
+              </div>
+            )}
+            {u.price_source ? (
+              <div className="border-t pt-1">
+                <div className="flex justify-between gap-6">
+                  <span className="text-muted-foreground">价格来源</span>
+                  <span className="break-all text-right">{u.price_source}</span>
+                </div>
+                <div className="flex justify-between gap-6">
+                  <span className="text-muted-foreground">单价 入/出 $/MTok</span>
+                  <span className="tabular-nums">
+                    {perMTok(u.input_price_per_token)} / {perMTok(u.output_price_per_token)}
+                  </span>
+                </div>
+                {(u.cache_read_tokens > 0 || u.cache_creation_tokens > 0) && (
+                  <div className="flex justify-between gap-6">
+                    <span className="text-muted-foreground">缓存 读/写 $/MTok</span>
+                    <span className="tabular-nums">
+                      {perMTok(u.cache_read_price_per_token)} / {perMTok(u.cache_creation_price_per_token)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            ) : null}
+            {(u.reasoning_effort_multiplier ?? 1) !== 1 && (
+              <div className="flex justify-between gap-6">
+                <span className="text-muted-foreground">推理等级倍率</span>
+                <span className="text-blue-400">{(u.reasoning_effort_multiplier ?? 1).toFixed(4)}x</span>
               </div>
             )}
             <div className="flex justify-between gap-6">

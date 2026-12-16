@@ -56,6 +56,14 @@ func (svc *Service) writeAuthError(c *gin.Context, kind protocolKind, msg string
 
 func (svc *Service) writeGatewayError(c *gin.Context, kind protocolKind, status int, typ, msg string) {
 	reqID := svc.ensureGatewayRequestID(c)
+	if protocol.NormalizeKind(kind) == protocol.KindGemini {
+		// Gemini 错误体：{"error":{"code","message","status"}}
+		c.JSON(status, gin.H{
+			"error":                     protocol.GeminiErrorObject(status, msg),
+			jsonKeyUpstreamOpsRequestID: reqID,
+		})
+		return
+	}
 	if protocol.NormalizeKind(kind) == protocol.KindAnthropic {
 		c.JSON(status, gin.H{
 			"type": "error",

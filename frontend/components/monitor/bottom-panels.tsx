@@ -64,6 +64,12 @@ const eventMeta: Record<NotificationEvent, { icon: LucideIcon; cls: string }> = 
   subscription_weekly_remaining_low: { icon: AlertTriangle, cls: "text-warning" },
   subscription_monthly_remaining_low: { icon: AlertTriangle, cls: "text-warning" },
   subscription_expiring: { icon: Clock3, cls: "text-warning" },
+  model_eval_failed: { icon: ShieldX, cls: "text-danger" },
+  model_eval_recovered: { icon: Bell, cls: "text-brand" },
+  model_eval_run_completed: { icon: Bell, cls: "text-brand" },
+  model_eval_budget_exceeded: { icon: AlertTriangle, cls: "text-warning" },
+  model_eval_review_pending: { icon: Clock3, cls: "text-warning" },
+  model_eval_fingerprint_mismatch: { icon: AlertTriangle, cls: "text-danger" },
 }
 
 const FEED_PREVIEW_SIZE = 10

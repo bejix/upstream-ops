@@ -25,6 +25,7 @@ type Config struct {
 	Upstream      UpstreamConfig      `mapstructure:"upstream" yaml:"upstream" json:"upstream"`
 	Gateway       GatewayConfig       `mapstructure:"gateway" yaml:"gateway" json:"gateway"`
 	Pricing       PricingConfig       `mapstructure:"pricing" yaml:"pricing" json:"pricing"`
+	ModelEval     ModelEvalConfig     `mapstructure:"modelEval" yaml:"modelEval" json:"modelEval"`
 	Log           LogConfig           `mapstructure:"log" yaml:"log" json:"log"`
 }
 
@@ -103,6 +104,8 @@ type RetentionConfig struct {
 	BalanceSnapshotsDays int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
 	NotificationLogsDays int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
 	AnnouncementsDays    int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
+	// ModelEvalRunsDays 模型测试运行记录（含结果）保留天数；未结束的运行不清理。
+	ModelEvalRunsDays int `mapstructure:"modelEvalRunsDays" yaml:"modelEvalRunsDays" json:"modelEvalRunsDays"`
 }
 
 // NotificationsConfig 通知去抖策略。所有字段都是"少烦我"取向，默认不丢消息只合并。
@@ -168,11 +171,31 @@ type PricingConfig struct {
 	FallbackFile             string `mapstructure:"fallbackFile" yaml:"fallbackFile" json:"fallbackFile"`
 	UpdateIntervalHours      int    `mapstructure:"updateIntervalHours" yaml:"updateIntervalHours" json:"updateIntervalHours"`
 	HashCheckIntervalMinutes int    `mapstructure:"hashCheckIntervalMinutes" yaml:"hashCheckIntervalMinutes" json:"hashCheckIntervalMinutes"`
+	// ModelsDevURL 官方参考价来源（models.dev api.json），用带 ETag 的条件请求同步。
+	ModelsDevURL string `mapstructure:"modelsDevURL" yaml:"modelsDevURL" json:"modelsDevURL"`
+	// ModelsDevIntervalHours models.dev 同步间隔（小时）。
+	ModelsDevIntervalHours int `mapstructure:"modelsDevIntervalHours" yaml:"modelsDevIntervalHours" json:"modelsDevIntervalHours"`
+}
+
+// ModelEvalConfig 模型测试库配置。
+type ModelEvalConfig struct {
+	Dubias DubiasConfig `mapstructure:"dubias" yaml:"dubias" json:"dubias"`
+}
+
+// DubiasConfig dubias 指纹参考数据。数据未找到单独许可，不随程序或镜像分发：
+// 由部署方放到 DataDir（unified_bank.json + shared_detector.bin），或开启 AutoDownload 首次使用时下载并校验哈希。
+type DubiasConfig struct {
+	DataDir      string   `mapstructure:"dataDir" yaml:"dataDir" json:"dataDir"`
+	AutoDownload bool     `mapstructure:"autoDownload" yaml:"autoDownload" json:"autoDownload"`
+	Sources      []string `mapstructure:"sources" yaml:"sources" json:"sources"`
+	// DetectorSHA256 可选：锁定 shared_detector.bin（解压后）的哈希。
+	DetectorSHA256 string `mapstructure:"detectorSHA256" yaml:"detectorSHA256" json:"detectorSHA256"`
 }
 
 const (
 	DefaultPricingRemoteURL = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json"
 	DefaultPricingHashURL   = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256"
+	DefaultModelsDevURL     = "https://models.dev/api.json"
 )
 
 func (p PricingConfig) WithDefaults() PricingConfig {
@@ -193,6 +216,12 @@ func (p PricingConfig) WithDefaults() PricingConfig {
 	}
 	if p.HashCheckIntervalMinutes <= 0 {
 		p.HashCheckIntervalMinutes = 10
+	}
+	if strings.TrimSpace(p.ModelsDevURL) == "" {
+		p.ModelsDevURL = DefaultModelsDevURL
+	}
+	if p.ModelsDevIntervalHours <= 0 {
+		p.ModelsDevIntervalHours = 6
 	}
 	return p
 }
@@ -467,6 +496,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.retention.balanceSnapshotsDays", 90)
 	v.SetDefault("scheduler.retention.notificationLogsDays", 90)
 	v.SetDefault("scheduler.retention.announcementsDays", 90)
+	v.SetDefault("scheduler.retention.modelEvalRunsDays", 90)
 
 	v.SetDefault("auth.enabled", false)
 	v.SetDefault("auth.username", "admin")
@@ -497,6 +527,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("pricing.fallbackFile", "./backend/gateway/pricing/default_prices.json")
 	v.SetDefault("pricing.updateIntervalHours", 24)
 	v.SetDefault("pricing.hashCheckIntervalMinutes", 10)
+	v.SetDefault("modelEval.dubias.dataDir", "./data/dubias")
+	v.SetDefault("modelEval.dubias.autoDownload", false)
+	v.SetDefault("pricing.modelsDevURL", DefaultModelsDevURL)
+	v.SetDefault("pricing.modelsDevIntervalHours", 6)
 
 	v.SetDefault("gateway.tempPauseSeconds", DefaultGatewayTempPauseSeconds)
 	v.SetDefault("gateway.forwardTimeoutSeconds", DefaultGatewayForwardTimeoutSeconds)

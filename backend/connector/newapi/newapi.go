@@ -110,7 +110,7 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 		return nil, fmt.Errorf("newapi login http: %w", err)
 	}
 	if resp.IsError() {
-		return nil, fmt.Errorf("newapi login: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+		return nil, fmt.Errorf("newapi login: %w", newAPIHTTPError(resp.StatusCode(), resp.Body()))
 	}
 	var wrapped newapiResp
 	if err := json.Unmarshal(resp.Body(), &wrapped); err != nil {
@@ -179,7 +179,7 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 
 func (c *Client) CheckAuth(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) error {
 	if session == nil || !newAPIHasAuth(session) {
-		return errors.New("missing newapi credential: 需要提供 Cookie 或系统访问令牌")
+		return errors.New("missing newapi credential: 需要提供 Cookie 或访问令牌")
 	}
 	_, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/user/self", session)
 	return err
@@ -224,7 +224,7 @@ func (c *Client) RefreshSession(ctx context.Context, ch *connector.Channel, sess
 	}
 	if resp.IsError() {
 		allowFallback := resp.StatusCode() == http.StatusUnauthorized
-		return nil, connector.WrapSessionRefreshError(fmt.Errorf("newapi refresh: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body())), allowFallback)
+		return nil, connector.WrapSessionRefreshError(fmt.Errorf("newapi refresh: %w", newAPIHTTPError(resp.StatusCode(), resp.Body())), allowFallback)
 	}
 
 	var wrapped newapiResp
@@ -278,7 +278,7 @@ func refreshSite(raw string) (string, string, error) {
 // newAPIHasAuth 判断 session 是否带有 NewAPI 通过鉴权所必需的凭据。
 // NewAPI 支持三种鉴权凭据：
 //   - access_token（登录后获得的 dashboard JWT）
-//   - 系统访问令牌（user.access_token，PAT）
+//   - 访问令牌（新版 nap_ 前缀带作用域 PAT，或旧版 32 位 user.access_token）
 //   - 老版本浏览器 session：Cookie 头（典型值 session=xxxxx; ...）
 //
 // 见 applyNewAPIAuth。
@@ -505,7 +505,7 @@ func (c *Client) RedeemCode(ctx context.Context, ch *connector.Channel, session 
 		return nil, fmt.Errorf("newapi redeem http: %w", err)
 	}
 	if resp.IsError() {
-		return nil, fmt.Errorf("newapi redeem: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+		return nil, fmt.Errorf("newapi redeem: %w", newAPIHTTPError(resp.StatusCode(), resp.Body()))
 	}
 	var wrapped newapiResp
 	if err := json.Unmarshal(resp.Body(), &wrapped); err != nil {
@@ -606,7 +606,7 @@ func (c *Client) CreateRecharge(ctx context.Context, ch *connector.Channel, sess
 		return nil, fmt.Errorf("newapi create recharge http: %w", err)
 	}
 	if resp.IsError() {
-		return nil, fmt.Errorf("newapi create recharge: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+		return nil, fmt.Errorf("newapi create recharge: %w", newAPIHTTPError(resp.StatusCode(), resp.Body()))
 	}
 	var wrapped struct {
 		Success bool            `json:"success"`
@@ -751,7 +751,7 @@ func (c *Client) CreateAPIKey(ctx context.Context, ch *connector.Channel, sessio
 		return nil, fmt.Errorf("newapi create api key http: %w", err)
 	}
 	if resp.IsError() {
-		return nil, fmt.Errorf("newapi create api key: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+		return nil, fmt.Errorf("newapi create api key: %w", newAPIHTTPError(resp.StatusCode(), resp.Body()))
 	}
 	data, err := decodeNewAPIWriteData(resp.Body(), "newapi create api key")
 	if err != nil {
@@ -805,7 +805,7 @@ func (c *Client) UpdateAPIKey(ctx context.Context, ch *connector.Channel, sessio
 		return nil, fmt.Errorf("newapi update api key http: %w", err)
 	}
 	if resp.IsError() {
-		return nil, fmt.Errorf("newapi update api key: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+		return nil, fmt.Errorf("newapi update api key: %w", newAPIHTTPError(resp.StatusCode(), resp.Body()))
 	}
 	data, err := decodeNewAPIWriteData(resp.Body(), "newapi update api key")
 	if err != nil {
@@ -839,7 +839,7 @@ func (c *Client) DeleteAPIKey(ctx context.Context, ch *connector.Channel, sessio
 		return fmt.Errorf("newapi delete api key http: %w", err)
 	}
 	if resp.IsError() {
-		return fmt.Errorf("newapi delete api key: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+		return fmt.Errorf("newapi delete api key: %w", newAPIHTTPError(resp.StatusCode(), resp.Body()))
 	}
 	return decodeNewAPIWrite(resp.Body(), "newapi delete api key")
 }
@@ -855,7 +855,7 @@ func (c *Client) RevealAPIKey(ctx context.Context, ch *connector.Channel, sessio
 		return "", fmt.Errorf("newapi reveal api key http: %w", err)
 	}
 	if resp.IsError() {
-		return "", fmt.Errorf("newapi reveal api key: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+		return "", fmt.Errorf("newapi reveal api key: %w", newAPIHTTPError(resp.StatusCode(), resp.Body()))
 	}
 	data, err := decodeNewAPIWriteData(resp.Body(), "newapi reveal api key")
 	if err != nil {
@@ -1034,7 +1034,7 @@ func (c *Client) postJSON(ctx context.Context, url string, session *connector.Au
 		return nil, err
 	}
 	if resp.IsError() {
-		return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
+		return nil, newAPIHTTPError(resp.StatusCode(), resp.Body())
 	}
 	return resp.Body(), nil
 }
@@ -1048,7 +1048,7 @@ func (c *Client) getRaw(ctx context.Context, url string, session *connector.Auth
 		return nil, err
 	}
 	if resp.IsError() {
-		return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
+		return nil, newAPIHTTPError(resp.StatusCode(), resp.Body())
 	}
 	return resp.Body(), nil
 }

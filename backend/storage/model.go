@@ -255,19 +255,27 @@ func (NotificationChannel) TableName() string { return "notification_channels" }
 type NotificationEvent string
 
 const (
-	EventBalanceLow                     NotificationEvent = "balance_low"
-	EventRateChanged                    NotificationEvent = "rate_changed"
-	EventRateStructureChanged           NotificationEvent = "rate_structure_changed"
-	EventRateAdded                      NotificationEvent = "rate_added"
-	EventRateRemoved                    NotificationEvent = "rate_removed"
-	EventAnnouncement                   NotificationEvent = "announcement"
-	EventLoginFailed                    NotificationEvent = "login_failed"
-	EventCaptchaFailed                  NotificationEvent = "captcha_failed"
-	EventMonitorFailed                  NotificationEvent = "monitor_failed"
-	EventSubscriptionDailyLow           NotificationEvent = "subscription_daily_remaining_low"
-	EventSubscriptionWeeklyLow          NotificationEvent = "subscription_weekly_remaining_low"
-	EventSubscriptionMonthlyLow         NotificationEvent = "subscription_monthly_remaining_low"
-	EventSubscriptionExpiring           NotificationEvent = "subscription_expiring"
+	EventBalanceLow             NotificationEvent = "balance_low"
+	EventRateChanged            NotificationEvent = "rate_changed"
+	EventRateStructureChanged   NotificationEvent = "rate_structure_changed"
+	EventRateAdded              NotificationEvent = "rate_added"
+	EventRateRemoved            NotificationEvent = "rate_removed"
+	EventAnnouncement           NotificationEvent = "announcement"
+	EventLoginFailed            NotificationEvent = "login_failed"
+	EventCaptchaFailed          NotificationEvent = "captcha_failed"
+	EventMonitorFailed          NotificationEvent = "monitor_failed"
+	EventSubscriptionDailyLow   NotificationEvent = "subscription_daily_remaining_low"
+	EventSubscriptionWeeklyLow  NotificationEvent = "subscription_weekly_remaining_low"
+	EventSubscriptionMonthlyLow NotificationEvent = "subscription_monthly_remaining_low"
+	EventSubscriptionExpiring   NotificationEvent = "subscription_expiring"
+	// 模型测试：序列失败 / 恢复、运行完成汇总（通知策略 always）、单次或每日预算触顶、
+	// 新的人工复核项（每次运行最多一条汇总）、指纹排名不在期望模型族内
+	EventModelEvalFailed              NotificationEvent = "model_eval_failed"
+	EventModelEvalRecovered           NotificationEvent = "model_eval_recovered"
+	EventModelEvalRunCompleted        NotificationEvent = "model_eval_run_completed"
+	EventModelEvalBudgetExceeded      NotificationEvent = "model_eval_budget_exceeded"
+	EventModelEvalReviewPending       NotificationEvent = "model_eval_review_pending"
+	EventModelEvalFingerprintMismatch NotificationEvent = "model_eval_fingerprint_mismatch"
 )
 
 // NotificationLog 通知发送记录。
@@ -342,13 +350,14 @@ const (
 	GatewayModelsModeHybrid = "hybrid"
 
 	// 上游协议（路由 / 直连渠道）
-	//   auto | openai_chat | openai_responses | anthropic
-	//   openai 为 openai_chat 的历史别名，读写时仍接受
+	//   auto | openai_chat | openai_responses | anthropic | gemini
+	//   openai 为 openai_chat 的历史别名，读写时仍接受；auto 不会自动选 gemini
 	GatewayUpstreamProtocolAuto            = "auto"
 	GatewayUpstreamProtocolOpenAI          = "openai"           // 兼容：等同 openai_chat
 	GatewayUpstreamProtocolOpenAIChat      = "openai_chat"      // /v1/chat/completions · messages
 	GatewayUpstreamProtocolOpenAIResponses = "openai_responses" // /v1/responses · input
 	GatewayUpstreamProtocolAnthropic       = "anthropic"        // /v1/messages
+	GatewayUpstreamProtocolGemini          = "gemini"           // /v1beta/models/{model}:generateContent
 
 	// GatewayRoute 上游来源：监控渠道 vs 直连提供商（base+key）
 	GatewayRouteSourceMonitor  = "monitor"
@@ -565,23 +574,34 @@ type GatewayUsageLog struct {
 	CacheReadTokens       int `gorm:"not null;default:0" json:"cache_read_tokens"`
 	CacheCreation5mTokens int `gorm:"not null;default:0" json:"cache_creation_5m_tokens"`
 	CacheCreation1hTokens int `gorm:"not null;default:0" json:"cache_creation_1h_tokens"`
-	ImageOutputTokens     int `gorm:"not null;default:0" json:"image_output_tokens"`
+	// OpenAI 缓存写入按 TTL 拆分（30m 与 12h 互斥且合计等于 CacheCreationTokens）
+	CacheCreation30mTokens int `gorm:"not null;default:0" json:"cache_creation_30m_tokens"`
+	CacheCreation12hTokens int `gorm:"not null;default:0" json:"cache_creation_12h_tokens"`
+	ImageOutputTokens      int `gorm:"not null;default:0" json:"image_output_tokens"`
 	// 推理 token（completion_tokens_details.reasoning_tokens），展示用，费用含在 output 单价内
-	ReasoningTokens       int     `gorm:"not null;default:0" json:"reasoning_tokens"`
-	InputCost             float64 `gorm:"not null;default:0" json:"input_cost"`
-	OutputCost            float64 `gorm:"not null;default:0" json:"output_cost"`
-	CacheCreationCost     float64 `gorm:"not null;default:0" json:"cache_creation_cost"`
-	CacheReadCost         float64 `gorm:"not null;default:0" json:"cache_read_cost"`
-	ImageOutputCost       float64 `gorm:"not null;default:0" json:"image_output_cost"`
-	TotalCost             float64 `gorm:"not null;default:0" json:"total_cost"`
-	ActualCost            float64 `gorm:"not null;default:0" json:"actual_cost"`
-	AccountStatsCost      float64 `gorm:"not null;default:0" json:"account_stats_cost"`
-	RateMultiplier        float64 `gorm:"not null;default:1" json:"rate_multiplier"`
-	BillingRateMultiplier float64 `gorm:"not null;default:1" json:"billing_rate_multiplier"`
-	AccountRateMultiplier float64 `gorm:"not null;default:1" json:"account_rate_multiplier"`
-	Stream                bool    `gorm:"not null;default:false" json:"stream"`
-	StatusCode            int     `gorm:"not null;default:0" json:"status_code"`
-	Success               bool    `gorm:"not null;default:false;index" json:"success"`
+	ReasoningTokens   int     `gorm:"not null;default:0" json:"reasoning_tokens"`
+	InputCost         float64 `gorm:"not null;default:0" json:"input_cost"`
+	OutputCost        float64 `gorm:"not null;default:0" json:"output_cost"`
+	CacheCreationCost float64 `gorm:"not null;default:0" json:"cache_creation_cost"`
+	CacheReadCost     float64 `gorm:"not null;default:0" json:"cache_read_cost"`
+	ImageOutputCost   float64 `gorm:"not null;default:0" json:"image_output_cost"`
+	TotalCost         float64 `gorm:"not null;default:0" json:"total_cost"`
+	ActualCost        float64 `gorm:"not null;default:0" json:"actual_cost"`
+	// 计费单价快照（USD/token，已含长上下文分档与 service tier），便于事后解释费用。
+	PriceSource                string  `gorm:"size:160;not null;default:''" json:"price_source"`
+	InputPricePerToken         float64 `gorm:"not null;default:0" json:"input_price_per_token"`
+	OutputPricePerToken        float64 `gorm:"not null;default:0" json:"output_price_per_token"`
+	CacheReadPricePerToken     float64 `gorm:"not null;default:0" json:"cache_read_price_per_token"`
+	CacheCreationPricePerToken float64 `gorm:"not null;default:0" json:"cache_creation_price_per_token"`
+	// ReasoningEffortMultiplier 按推理等级应用的整单倍率（未配置为 1）。
+	ReasoningEffortMultiplier float64 `gorm:"not null;default:1" json:"reasoning_effort_multiplier"`
+	AccountStatsCost          float64 `gorm:"not null;default:0" json:"account_stats_cost"`
+	RateMultiplier            float64 `gorm:"not null;default:1" json:"rate_multiplier"`
+	BillingRateMultiplier     float64 `gorm:"not null;default:1" json:"billing_rate_multiplier"`
+	AccountRateMultiplier     float64 `gorm:"not null;default:1" json:"account_rate_multiplier"`
+	Stream                    bool    `gorm:"not null;default:false" json:"stream"`
+	StatusCode                int     `gorm:"not null;default:0" json:"status_code"`
+	Success                   bool    `gorm:"not null;default:false;index" json:"success"`
 	// ErrorMessage 短摘要（列表/告警）；ErrorDetail / UpstreamErrorBody 供 debug 追踪
 	ErrorMessage         string    `gorm:"type:text" json:"error_message,omitempty"`
 	ErrorType            string    `gorm:"size:32;not null;default:'';index" json:"error_type,omitempty"` // transport|http|config|internal
@@ -601,24 +621,32 @@ func (GatewayUsageLog) TableName() string { return "gateway_usage_logs" }
 // ModelPriceOverride 覆盖内置模型价格。token 单价单位为 USD/token；
 // 图片档位为 USD/张；视频档位为 USD/秒。
 type ModelPriceOverride struct {
-	ID                         uint      `gorm:"primaryKey" json:"id"`
-	ModelName                  string    `gorm:"size:256;not null;uniqueIndex" json:"model_name"`
-	BillingMode                string    `gorm:"size:32;not null;default:'token'" json:"billing_mode"`
-	InputPricePerToken         float64   `gorm:"not null;default:0" json:"input_price_per_token"`
-	OutputPricePerToken        float64   `gorm:"not null;default:0" json:"output_price_per_token"`
-	CacheCreationPricePerToken float64   `gorm:"not null;default:0" json:"cache_creation_price_per_token"`
-	CacheReadPricePerToken     float64   `gorm:"not null;default:0" json:"cache_read_price_per_token"`
-	PerRequestPrice            float64   `gorm:"not null;default:0" json:"per_request_price"`
-	PricingTiersJSON           string    `gorm:"type:text;not null;default:''" json:"pricing_tiers_json"`
-	ImagePrice1K               float64   `gorm:"not null;default:0" json:"image_price_1k"`
-	ImagePrice2K               float64   `gorm:"not null;default:0" json:"image_price_2k"`
-	ImagePrice4K               float64   `gorm:"not null;default:0" json:"image_price_4k"`
-	VideoPrice480P             float64   `gorm:"not null;default:0" json:"video_price_480p"`
-	VideoPrice720P             float64   `gorm:"not null;default:0" json:"video_price_720p"`
-	VideoPrice1080P            float64   `gorm:"not null;default:0" json:"video_price_1080p"`
-	Enabled                    bool      `gorm:"default:true" json:"enabled"`
-	CreatedAt                  time.Time `json:"created_at"`
-	UpdatedAt                  time.Time `json:"updated_at"`
+	ID                         uint    `gorm:"primaryKey" json:"id"`
+	ModelName                  string  `gorm:"size:256;not null;uniqueIndex" json:"model_name"`
+	BillingMode                string  `gorm:"size:32;not null;default:'token'" json:"billing_mode"`
+	InputPricePerToken         float64 `gorm:"not null;default:0" json:"input_price_per_token"`
+	OutputPricePerToken        float64 `gorm:"not null;default:0" json:"output_price_per_token"`
+	CacheCreationPricePerToken float64 `gorm:"not null;default:0" json:"cache_creation_price_per_token"`
+	CacheReadPricePerToken     float64 `gorm:"not null;default:0" json:"cache_read_price_per_token"`
+	// CacheCreation1hPricePerToken Anthropic 1h 缓存写入；0 表示按普通缓存写入价。
+	CacheCreation1hPricePerToken float64 `gorm:"not null;default:0" json:"cache_creation_1h_price_per_token"`
+	// CacheCreation12hPricePerToken OpenAI 12h 缓存写入；0 表示按普通缓存写入价。
+	CacheCreation12hPricePerToken float64 `gorm:"not null;default:0" json:"cache_creation_12h_price_per_token"`
+	// ReasoningPricePerToken 推理 token 单价；0 表示按输出价。
+	ReasoningPricePerToken float64 `gorm:"not null;default:0" json:"reasoning_price_per_token"`
+	// ReasoningEffortMultipliersJSON 按推理等级的整单倍率，如 {"high":1.2}；未配置的等级按 1 倍。
+	ReasoningEffortMultipliersJSON string    `gorm:"type:text;not null;default:''" json:"reasoning_effort_multipliers_json"`
+	PerRequestPrice                float64   `gorm:"not null;default:0" json:"per_request_price"`
+	PricingTiersJSON               string    `gorm:"type:text;not null;default:''" json:"pricing_tiers_json"`
+	ImagePrice1K                   float64   `gorm:"not null;default:0" json:"image_price_1k"`
+	ImagePrice2K                   float64   `gorm:"not null;default:0" json:"image_price_2k"`
+	ImagePrice4K                   float64   `gorm:"not null;default:0" json:"image_price_4k"`
+	VideoPrice480P                 float64   `gorm:"not null;default:0" json:"video_price_480p"`
+	VideoPrice720P                 float64   `gorm:"not null;default:0" json:"video_price_720p"`
+	VideoPrice1080P                float64   `gorm:"not null;default:0" json:"video_price_1080p"`
+	Enabled                        bool      `gorm:"default:true" json:"enabled"`
+	CreatedAt                      time.Time `json:"created_at"`
+	UpdatedAt                      time.Time `json:"updated_at"`
 }
 
 func (ModelPriceOverride) TableName() string { return "model_price_overrides" }

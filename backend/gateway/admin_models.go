@@ -148,7 +148,7 @@ func (a *AdminService) pullRouteModels(ctx context.Context, group *storage.Gatew
 			SiteURL: target.BaseURL,
 		}
 		var fetchErr error
-		models, fetchErr = a.fetchUpstreamModels(ctx, pseudo, target.APIKey, ua)
+		models, fetchErr = a.fetchUpstreamModelsForProtocol(ctx, pseudo, target.APIKey, ua, a.routeUpstreamProtocol(&route, target))
 		if fetchErr != nil {
 			rr.Error = fetchErr.Error()
 			return routeModelPull{rr: rr}
@@ -173,7 +173,7 @@ func (a *AdminService) pullRouteModels(ctx context.Context, group *storage.Gatew
 			return routeModelPull{rr: rr}
 		}
 		var fetchErr error
-		models, fetchErr = a.fetchUpstreamModels(ctx, ch, secret, ua)
+		models, fetchErr = a.fetchUpstreamModelsForProtocol(ctx, ch, secret, ua, a.routeUpstreamProtocol(&route, nil))
 		if fetchErr != nil {
 			rr.Error = fetchErr.Error()
 			return routeModelPull{rr: rr}

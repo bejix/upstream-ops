@@ -66,6 +66,9 @@ func (svc *Service) effectiveFirstTokenTimeout(
 // errFirstTokenTimeout 首字超时，按传输类错误走重试/顺延。
 var errFirstTokenTimeout = errors.New("first token timeout")
 
+// errEmptyUpstreamStream 上游 2xx 但没有任何 SSE 事件（空流，或 200 携带非 SSE 错误体）。
+var errEmptyUpstreamStream = errors.New("upstream returned empty stream")
+
 func (svc *Service) isFirstTokenTimeout(err error) bool {
 	return err != nil && (errors.Is(err, errFirstTokenTimeout) || strings.Contains(err.Error(), "first token timeout"))
 }

@@ -63,6 +63,11 @@ export type PriceFormState = {
   output_mtok: string
   cache_create_mtok: string
   cache_read_mtok: string
+  cache_create_1h_mtok: string
+  cache_create_12h_mtok: string
+  reasoning_mtok: string
+  /** JSON，如 {"high":1.2}；留空表示不按推理等级加价 */
+  reasoning_effort_multipliers: string
   per_request_price: string
   pricing_tiers: PriceTierFormState[]
   image_price_1k: string
@@ -646,6 +651,10 @@ export const emptyPriceForm = (): PriceFormState => ({
   output_mtok: "0",
   cache_create_mtok: "0",
   cache_read_mtok: "0",
+  cache_create_1h_mtok: "0",
+  cache_create_12h_mtok: "0",
+  reasoning_mtok: "0",
+  reasoning_effort_multipliers: "",
   per_request_price: "0",
   pricing_tiers: [],
   image_price_1k: "0",

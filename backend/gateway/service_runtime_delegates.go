@@ -87,6 +87,10 @@ func (s *Service) fetchUpstreamModels(ctx context.Context, ch *storage.Channel, 
 	return s.runtime().fetchUpstreamModels(ctx, ch, apiKey, userAgent)
 }
 
+func (s *Service) fetchUpstreamModelsForProtocol(ctx context.Context, ch *storage.Channel, apiKey, userAgent, upstreamProtocol string) ([]string, error) {
+	return s.runtime().fetchUpstreamModelsForProtocol(ctx, ch, apiKey, userAgent, upstreamProtocol)
+}
+
 // HandleCountTokens 处理 Anthropic count_tokens。
 func (s *Service) HandleCountTokens(c *gin.Context) {
 	s.runtime().HandleCountTokens(c)

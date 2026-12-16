@@ -3,6 +3,8 @@ package gateway
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 )
 
 // ModelMap 模型名映射（客户端 → 上游）；键 "*" 表示通配。
@@ -131,7 +133,8 @@ func ExtractStreamFlag(body []byte) bool {
 //  1. reasoning.effort（Responses / Codex 嵌套）
 //  2. reasoning_effort（Chat Completions 扁平）
 //  3. output_config.effort（Claude / Claude Code）
-//  4. 模型名后缀推导（如 gpt-5-high / o3-xhigh）
+//  0. 模型名括号后缀（如 gpt-5(high)、claude-sonnet-4-6(16384)）优先于 body 参数
+//  4. 模型名末段推导（如 gpt-5-high / o3-xhigh）
 //  5. 国产 thinking 开启但无档位时默认 "high"（见 ApplyThinkingEnabledEffortFallback；
 //     此处仅用 body.model 做初判，路由映射后的上游模型在转发路径再补一次）
 func ExtractMetaFromBody(body []byte) (serviceTier, reasoningEffort string) {
@@ -151,12 +154,17 @@ func ExtractMetaFromBody(body []byte) (serviceTier, reasoningEffort string) {
 		Thinking *struct {
 			Type string `json:"type"`
 		} `json:"thinking"`
+		// Gemini generateContent：generationConfig.thinkingConfig
+		GenerationConfig map[string]any `json:"generationConfig"`
 	}
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return "", ""
 	}
 	serviceTier = strings.TrimSpace(obj.ServiceTier)
 
+	if _, intent := protocol.ParseReasoningSuffix(obj.Model); intent.IsSet() {
+		return serviceTier, intent.Label()
+	}
 	if obj.Reasoning != nil {
 		if e := normalizeOpenAIReasoningEffort(obj.Reasoning.Effort); e != "" {
 			return serviceTier, e
@@ -168,6 +176,11 @@ func ExtractMetaFromBody(body []byte) (serviceTier, reasoningEffort string) {
 	if obj.OutputConfig != nil {
 		if e := normalizeClaudeOutputEffort(obj.OutputConfig.Effort); e != "" {
 			return serviceTier, e
+		}
+	}
+	if obj.GenerationConfig != nil {
+		if intent := protocol.GeminiRequestIntent(map[string]any{"generationConfig": obj.GenerationConfig}); intent.IsSet() {
+			return serviceTier, intent.Label()
 		}
 	}
 	if e := deriveReasoningEffortFromModel(obj.Model); e != "" {

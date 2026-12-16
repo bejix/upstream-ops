@@ -324,6 +324,9 @@ export function PricesPanel({
                     ["output_mtok", "输出 $/MTok"],
                     ["cache_create_mtok", "缓存写入 $/MTok"],
                     ["cache_read_mtok", "缓存读取 $/MTok"],
+                    ["cache_create_1h_mtok", "1h 缓存写入 $/MTok（Anthropic，0=同缓存写入）"],
+                    ["cache_create_12h_mtok", "12h 缓存写入 $/MTok（OpenAI，0=同缓存写入）"],
+                    ["reasoning_mtok", "推理 $/MTok（0=同输出）"],
                   ].map(([field, label]) => (
                     <div className="space-y-1.5" key={field}>
                       <Label>{label}</Label>
@@ -331,11 +334,20 @@ export function PricesPanel({
                         type="number"
                         min="0"
                         step="0.01"
-                        value={priceForm[field as keyof Pick<PriceFormState, "input_mtok" | "output_mtok" | "cache_create_mtok" | "cache_read_mtok">]}
+                        value={priceForm[field as keyof Pick<PriceFormState, "input_mtok" | "output_mtok" | "cache_create_mtok" | "cache_read_mtok" | "cache_create_1h_mtok" | "cache_create_12h_mtok" | "reasoning_mtok">]}
                         onChange={(e) => setPriceForm({ ...priceForm, [field]: e.target.value })}
                       />
                     </div>
                   ))}
+                </div>
+                <div className="space-y-1.5">
+                  <Label>推理等级倍率（JSON，可选）</Label>
+                  <Input
+                    placeholder='{"high":1.2,"xhigh":1.5}'
+                    value={priceForm.reasoning_effort_multipliers}
+                    onChange={(e) => setPriceForm({ ...priceForm, reasoning_effort_multipliers: e.target.value })}
+                  />
+                  <p className="text-[11px] text-muted-foreground">按请求生效的推理等级对整单乘倍率；未列出的等级按 1 倍。</p>
                 </div>
               </div>
             ) : null}

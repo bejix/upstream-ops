@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react"
 import { useLocation, useNavigate } from "react-router-dom"
 import {
   Bell,
+  FlaskConical,
   LayoutDashboard,
   Network,
   Plus,
@@ -177,6 +178,12 @@ export function DockBar() {
       label: "请求网关",
       path: "/gateway",
       gradient: "from-violet-400 via-indigo-500 to-blue-600",
+    },
+    {
+      icon: FlaskConical,
+      label: "模型测试",
+      path: "/model-tests",
+      gradient: "from-lime-400 via-green-500 to-emerald-600",
     },
     {
       icon: Settings,

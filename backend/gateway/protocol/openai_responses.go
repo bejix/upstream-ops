@@ -98,8 +98,8 @@ func OpenAIChatToResponsesRequest(body []byte, model string, stream bool) ([]byt
 		out["top_p"] = v
 	}
 	// reasoning
-	if v, ok := in["reasoning_effort"].(string); ok && strings.TrimSpace(v) != "" {
-		out["reasoning"] = map[string]any{"effort": v}
+	if effort := OpenAIChatRequestIntent(in).OpenAIEffort(); effort != "" {
+		out["reasoning"] = map[string]any{"effort": effort}
 	}
 	// tools：chat 嵌套 function → responses 扁平结构
 	if tools, ok := in["tools"]; ok {
@@ -492,24 +492,7 @@ func AnthropicToResponsesRequest(body []byte, model string, stream bool) ([]byte
 	}
 
 	// thinking / output_config.effort → reasoning
-	effort := ""
-	if oc, ok := in["output_config"].(map[string]any); ok {
-		if e, ok := oc["effort"].(string); ok && strings.TrimSpace(e) != "" {
-			effort = e
-		}
-	}
-	if effort == "" {
-		if thinking, ok := in["thinking"].(map[string]any); ok {
-			if typ, _ := thinking["type"].(string); typ == "enabled" {
-				budget, _ := asInt(thinking["budget_tokens"])
-				effort = budgetToEffort(budget)
-			}
-		}
-	}
-	if effort != "" {
-		if effort == "max" {
-			effort = "xhigh"
-		}
+	if effort := anthropicIntentToOpenAIEffort(AnthropicRequestIntent(in)); effort != "" {
 		out["reasoning"] = map[string]any{"effort": effort, "summary": "auto"}
 	}
 
@@ -874,10 +857,8 @@ func ResponsesToOpenAIChatRequestWithToolBridge(body []byte, model string, strea
 	if tc, ok := in["tool_choice"]; ok {
 		out["tool_choice"] = convertResponsesToolChoiceToChatWithToolBridge(tc, bridge)
 	}
-	if r, ok := in["reasoning"].(map[string]any); ok {
-		if e, ok := r["effort"].(string); ok && e != "" {
-			out["reasoning_effort"] = e
-		}
+	if effort := ResponsesRequestIntent(in).OpenAIEffort(); effort != "" {
+		out["reasoning_effort"] = effort
 	}
 	if st, ok := in["service_tier"].(string); ok && st != "" {
 		out["service_tier"] = st

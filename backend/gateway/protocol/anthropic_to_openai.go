@@ -122,12 +122,9 @@ func AnthropicToOpenAIRequest(body []byte, model string, stream bool) ([]byte, e
 		out["tool_choice"] = convertToolChoiceAnthropicToOpenAI(tc)
 	}
 
-	// thinking → reasoning_effort
-	if thinking, ok := in["thinking"].(map[string]any); ok {
-		if typ, _ := thinking["type"].(string); typ == "enabled" {
-			budget, _ := asInt(thinking["budget_tokens"])
-			out["reasoning_effort"] = budgetToEffort(budget)
-		}
+	// thinking / output_config.effort → reasoning_effort
+	if effort := anthropicIntentToOpenAIEffort(AnthropicRequestIntent(in)); effort != "" {
+		out["reasoning_effort"] = effort
 	}
 
 	return json.Marshal(out)
@@ -432,15 +429,11 @@ func convertToolChoiceAnthropicToOpenAI(tc any) any {
 	}
 }
 
-func budgetToEffort(budget int) string {
-	if budget <= 0 {
-		return "medium"
+// anthropicIntentToOpenAIEffort Anthropic 推理意图转 OpenAI 档位：thinking.disabled 不下发 none，
+// 交给 OpenAI 模型自身默认（老模型不支持 none）。
+func anthropicIntentToOpenAIEffort(intent ReasoningIntent) string {
+	if intent.Mode == ReasoningNone {
+		return ""
 	}
-	if budget <= 2048 {
-		return "low"
-	}
-	if budget <= 16000 {
-		return "medium"
-	}
-	return "high"
+	return intent.OpenAIEffort()
 }

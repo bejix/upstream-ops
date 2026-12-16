@@ -138,7 +138,31 @@ func parseUsageMapSub2API(u map[string]any) UsageTokens {
 	if out.CacheCreationTokens == 0 && (c5 > 0 || c1h > 0) {
 		out.CacheCreationTokens = c5 + c1h
 	}
+	out.CacheCreation30mTokens, out.CacheCreation12hTokens = openAICacheCreationTTLTokensFromUsage(u, out.CacheCreationTokens)
 	return out
+}
+
+// openAICacheCreationTTLTokensFromUsage 读取 {input,prompt}_tokens_details.cache_write_tokens_details
+// 的 ttl_30m_tokens / ttl_12h_tokens。两桶必须都是非负整数且合计等于总写入，否则视为无拆分。
+func openAICacheCreationTTLTokensFromUsage(u map[string]any, aggregate int) (int, int) {
+	for _, key := range []string{"input_tokens_details", "prompt_tokens_details"} {
+		d, ok := u[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		details, ok := d["cache_write_tokens_details"].(map[string]any)
+		if !ok {
+			continue
+		}
+		short, okShort := details["ttl_30m_tokens"].(float64)
+		long, okLong := details["ttl_12h_tokens"].(float64)
+		if !okShort || !okLong || short < 0 || long < 0 || short != float64(int(short)) || long != float64(int(long)) ||
+			int(short)+int(long) != aggregate {
+			return 0, 0
+		}
+		return int(short), int(long)
+	}
+	return 0, 0
 }
 
 // openAICacheReadTokensFromUsage 对齐 sub2api：
@@ -487,9 +511,91 @@ func ParseAnthropicSSEUsage(stream []byte) UsageTokens {
 	return out
 }
 
+// ParseGeminiUsage 从 Gemini 响应 / 流式 chunk 解析 usageMetadata（也接受 JSON 数组形态的整包流）。
+func ParseGeminiUsage(body []byte) UsageTokens {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return UsageTokens{}
+	}
+	if body[0] == '[' {
+		var items []map[string]any
+		if json.Unmarshal(body, &items) != nil {
+			return UsageTokens{}
+		}
+		var out UsageTokens
+		for _, item := range items {
+			out = mergeUsagePreferNewer(out, geminiUsageFromMap(item))
+		}
+		return out
+	}
+	var raw map[string]any
+	if json.Unmarshal(body, &raw) != nil {
+		return UsageTokens{}
+	}
+	return geminiUsageFromMap(raw)
+}
+
+// geminiUsageFromMap usageMetadata → UsageTokens：
+//   - InputTokens = promptTokenCount + toolUsePromptTokenCount（promptTokenCount 已含 cachedContentTokenCount，
+//     与 OpenAI prompt_tokens 同口径，落库前 SplitOpenAIUsageBuckets 减去缓存，缓存不会重复计费）
+//   - OutputTokens = candidatesTokenCount + thoughtsTokenCount（思考按输出计费，候选数不含思考）
+//   - CacheReadTokens = cachedContentTokenCount；ReasoningTokens = thoughtsTokenCount
+func geminiUsageFromMap(raw map[string]any) UsageTokens {
+	um, _ := raw["usageMetadata"].(map[string]any)
+	if um == nil {
+		um, _ = raw["usage_metadata"].(map[string]any)
+	}
+	if um == nil {
+		return UsageTokens{}
+	}
+	thoughts := max0(mapInt(um, "thoughtsTokenCount", "thoughts_token_count"))
+	out := UsageTokens{
+		InputTokens: max0(mapInt(um, "promptTokenCount", "prompt_token_count")) +
+			max0(mapInt(um, "toolUsePromptTokenCount", "tool_use_prompt_token_count")),
+		OutputTokens:    max0(mapInt(um, "candidatesTokenCount", "candidates_token_count")) + thoughts,
+		CacheReadTokens: max0(mapInt(um, "cachedContentTokenCount", "cached_content_token_count")),
+		ReasoningTokens: thoughts,
+	}
+	if details, ok := um["candidatesTokensDetails"].([]any); ok {
+		for _, raw := range details {
+			d, _ := raw.(map[string]any)
+			if modality, _ := d["modality"].(string); strings.EqualFold(modality, "IMAGE") {
+				out.ImageOutputTokens += max0(mapInt(d, "tokenCount"))
+			}
+		}
+	}
+	return out
+}
+
+// ParseGeminiStreamUsage 从 Gemini 流解析 usage：SSE（alt=sse）、JSON 数组，或旁路收集的逐行 data。
+// usageMetadata 在流中是累计值，取最新的非零字段。
+func ParseGeminiStreamUsage(stream []byte) UsageTokens {
+	var out UsageTokens
+	payloads := splitSSEDataPayloads(stream)
+	if len(payloads) == 0 {
+		if u := ParseGeminiUsage(stream); usageNonEmpty(u) {
+			return u
+		}
+		for _, line := range bytes.Split(stream, []byte("\n")) {
+			out = mergeUsagePreferNewer(out, ParseGeminiUsage(line))
+		}
+		return out
+	}
+	for _, payload := range payloads {
+		out = mergeUsagePreferNewer(out, ParseGeminiUsage([]byte(payload)))
+	}
+	return out
+}
+
 // ParseUsage 按协议与是否 SSE 统一解析 usage（gateway 转发落库入口）。
 func ParseUsage(body []byte, stream bool, kind protocol.Kind) UsageTokens {
 	k := protocol.NormalizeKind(kind)
+	if k == protocol.KindGemini {
+		if stream {
+			return ParseGeminiStreamUsage(body)
+		}
+		return ParseGeminiUsage(body)
+	}
 	if stream {
 		if k == protocol.KindAnthropic {
 			return ParseAnthropicSSEUsage(body)

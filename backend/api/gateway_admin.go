@@ -740,6 +740,7 @@ func upsertGatewayPrice(c *gin.Context, d *Deps) {
 	}
 	for _, price := range []float64{
 		item.InputPricePerToken, item.OutputPricePerToken, item.CacheCreationPricePerToken, item.CacheReadPricePerToken,
+		item.CacheCreation1hPricePerToken, item.CacheCreation12hPricePerToken, item.ReasoningPricePerToken,
 		item.PerRequestPrice, item.ImagePrice1K, item.ImagePrice2K, item.ImagePrice4K,
 		item.VideoPrice480P, item.VideoPrice720P, item.VideoPrice1080P,
 	} {
@@ -760,6 +761,10 @@ func upsertGatewayPrice(c *gin.Context, d *Deps) {
 				return
 			}
 		}
+	}
+	if _, err := gateway.ParseReasoningEffortMultipliers(item.ReasoningEffortMultipliersJSON); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid reasoning_effort_multipliers_json: " + err.Error()})
+		return
 	}
 	if err := d.ModelPrices.Upsert(&item); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

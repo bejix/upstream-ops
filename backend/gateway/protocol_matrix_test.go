@@ -22,6 +22,7 @@ import (
 //  4. /v1/chat/completions → responses
 //  5. /v1/responses → chat
 //  6. /v1/responses → messages
+//  7. Gemini 维度：/v1beta ↔ chat / messages / responses（经 Chat 中转），以及三协议 → gemini 上游
 
 func TestProtocolMatrix_RequestConversion(t *testing.T) {
 	type caseReq struct {
@@ -242,6 +243,108 @@ func TestProtocolMatrix_RequestConversion(t *testing.T) {
 				}
 			},
 		},
+		// ---------- Gemini 维度（经 Chat 中转） ----------
+		{
+			name:   "gemini→chat",
+			in:     protocol.KindGemini,
+			up:     protocol.KindOpenAIChat,
+			inPath: "/v1beta/models/m:streamGenerateContent",
+			body: `{"model":"m","stream":true,
+				"contents":[{"role":"user","parts":[{"text":"hi"}]},
+					{"role":"model","parts":[{"functionCall":{"name":"Bash","args":{"cmd":"ls"}},"thoughtSignature":"s1"}]},
+					{"role":"user","parts":[{"functionResponse":{"name":"Bash","response":{"result":"ok"}}}]}],
+				"tools":[{"functionDeclarations":[{"name":"Bash","parameters":{"type":"OBJECT","properties":{"cmd":{"type":"STRING"}}}}]}]}`,
+			checkUp: func(t *testing.T, path string, raw []byte) {
+				if path != "/v1/chat/completions" {
+					t.Fatalf("path=%s", path)
+				}
+				s := string(raw)
+				for _, want := range []string{`"role":"tool"`, `"tool_calls"`, `"thought_signature":"s1"`, `"include_usage":true`, `"type":"string"`} {
+					if !strings.Contains(s, want) {
+						t.Fatalf("missing %s: %s", want, raw)
+					}
+				}
+			},
+		},
+		{
+			name:   "gemini→messages",
+			in:     protocol.KindGemini,
+			up:     protocol.KindAnthropic,
+			inPath: "/v1beta/models/m:generateContent",
+			body: `{"model":"m","stream":true,"systemInstruction":{"parts":[{"text":"sys"}]},
+				"contents":[{"role":"user","parts":[{"text":"run"}]},
+					{"role":"model","parts":[{"functionCall":{"id":"t1","name":"ping","args":{}}}]},
+					{"role":"user","parts":[{"functionResponse":{"id":"t1","name":"ping","response":{"result":"pong"}}}]}],
+				"tools":[{"functionDeclarations":[{"name":"ping"}]}]}`,
+			checkUp: func(t *testing.T, path string, raw []byte) {
+				if path != "/v1/messages" {
+					t.Fatalf("path=%s", path)
+				}
+				s := string(raw)
+				if !strings.Contains(s, "tool_use") || !strings.Contains(s, "tool_result") || !strings.Contains(s, `"system"`) {
+					t.Fatalf("history lost: %s", raw)
+				}
+			},
+		},
+		{
+			name:   "gemini→responses",
+			in:     protocol.KindGemini,
+			up:     protocol.KindOpenAIResponses,
+			inPath: "/v1beta/models/m:streamGenerateContent",
+			body:   `{"model":"m","stream":true,"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}}`,
+			checkUp: func(t *testing.T, path string, raw []byte) {
+				if path != "/v1/responses" {
+					t.Fatalf("path=%s", path)
+				}
+				if !strings.Contains(string(raw), `"input"`) || !strings.Contains(string(raw), `"effort":"low"`) {
+					t.Fatalf("responses body: %s", raw)
+				}
+			},
+		},
+		{
+			name:   "chat→gemini",
+			in:     protocol.KindOpenAIChat,
+			up:     protocol.KindGemini,
+			inPath: "/v1/chat/completions",
+			body: `{"model":"m","stream":true,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],
+				"tools":[{"type":"function","function":{"name":"Bash","parameters":{"type":"object","properties":{}}}}]}`,
+			checkUp: func(t *testing.T, path string, raw []byte) {
+				if path != "/v1beta/models/m:streamGenerateContent?alt=sse" {
+					t.Fatalf("path=%s", path)
+				}
+				assertGeminiBody(t, raw, "functionDeclarations", "systemInstruction")
+			},
+		},
+		{
+			name:   "messages→gemini",
+			in:     protocol.KindAnthropic,
+			up:     protocol.KindGemini,
+			inPath: "/v1/messages",
+			body: `{"model":"m","max_tokens":64,"stream":true,"system":"sys",
+				"messages":[{"role":"user","content":"run"},
+					{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"cmd":"ls"}}]},
+					{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}],
+				"tools":[{"name":"Bash","input_schema":{"type":"object","properties":{"cmd":{"type":"string"}}}}]}`,
+			checkUp: func(t *testing.T, path string, raw []byte) {
+				if path != "/v1beta/models/m:streamGenerateContent?alt=sse" {
+					t.Fatalf("path=%s", path)
+				}
+				assertGeminiBody(t, raw, "functionCall", "functionResponse", "functionDeclarations", "systemInstruction")
+			},
+		},
+		{
+			name:   "responses→gemini",
+			in:     protocol.KindOpenAIResponses,
+			up:     protocol.KindGemini,
+			inPath: "/v1/responses",
+			body:   `{"model":"m","stream":true,"instructions":"sys","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"low"}}`,
+			checkUp: func(t *testing.T, path string, raw []byte) {
+				if path != "/v1beta/models/m:streamGenerateContent?alt=sse" {
+					t.Fatalf("path=%s", path)
+				}
+				assertGeminiBody(t, raw, "contents", "thinkingBudget")
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -381,6 +484,85 @@ func TestProtocolMatrix_TrueStreamAllDirections(t *testing.T) {
 			wantClient:   []string{"response.created", "output_text.delta", "P", "Q", "response.completed"},
 			forbidClient: []string{"event: message_start", "text_delta"},
 		},
+		// ---------- Gemini 维度 ----------
+		{
+			name:      "gemini←chat 真流",
+			inbound:   protocol.KindGemini,
+			upstream:  protocol.KindOpenAIChat,
+			upPath:    "/v1/chat/completions",
+			clientReq: `{"model":"m","stream":true,"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			upstreamChunks: []string{
+				`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n",
+				`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"delta":{"content":"Hel"},"finish_reason":null}]}` + "\n\n",
+				`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"delta":{"content":"lo"},"finish_reason":null}]}` + "\n\n",
+				`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}` + "\n\n",
+				`data: [DONE]` + "\n\n",
+			},
+			wantClient:   []string{`"candidates"`, `"text":"Hel"`, `"text":"lo"`, `"finishReason":"STOP"`, `"usageMetadata"`},
+			forbidClient: []string{"chat.completion.chunk", "[DONE]"},
+		},
+		{
+			name:      "gemini←messages 真流",
+			inbound:   protocol.KindGemini,
+			upstream:  protocol.KindAnthropic,
+			upPath:    "/v1/messages",
+			clientReq: `{"model":"m","stream":true,"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			upstreamChunks: []string{
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"m\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"AB\"}}\n\n",
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"CD\"}}\n\n",
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			},
+			wantClient:   []string{`"text":"AB"`, `"text":"CD"`, `"finishReason":"STOP"`},
+			forbidClient: []string{"event: message_start", "text_delta", "chat.completion.chunk", "[DONE]"},
+		},
+		{
+			name:      "gemini←responses 真流",
+			inbound:   protocol.KindGemini,
+			upstream:  protocol.KindOpenAIResponses,
+			upPath:    "/v1/responses",
+			clientReq: `{"model":"m","stream":true,"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			upstreamChunks: []string{
+				"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"m\"}}\n\n",
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"X\"}\n\n",
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Y\"}\n\n",
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"XY\"}]}]}}\n\n",
+			},
+			wantClient:   []string{`"text":"X"`, `"text":"Y"`, `"finishReason":"STOP"`},
+			forbidClient: []string{"event: response.", "chat.completion.chunk", "[DONE]"},
+		},
+		{
+			name:           "chat←gemini 真流",
+			inbound:        protocol.KindOpenAIChat,
+			upstream:       protocol.KindGemini,
+			upPath:         "/v1beta/models/m:streamGenerateContent?alt=sse",
+			clientReq:      `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			upstreamChunks: geminiUpstreamChunks(),
+			wantClient:     []string{"chat.completion.chunk", `"reasoning_content":"think"`, `"content":"Hel"`, `"content":"lo"`, `"finish_reason":"stop"`, "[DONE]"},
+			forbidClient:   []string{`"candidates"`, `"usageMetadata"`},
+		},
+		{
+			name:           "messages←gemini 真流",
+			inbound:        protocol.KindAnthropic,
+			upstream:       protocol.KindGemini,
+			upPath:         "/v1beta/models/m:streamGenerateContent?alt=sse",
+			clientReq:      `{"model":"m","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`,
+			upstreamChunks: geminiUpstreamChunks(),
+			wantClient:     []string{"event: message_start", "text_delta", "Hel", "event: message_stop"},
+			forbidClient:   []string{`"candidates"`, "chat.completion.chunk", "[DONE]"},
+		},
+		{
+			name:           "responses←gemini 真流",
+			inbound:        protocol.KindOpenAIResponses,
+			upstream:       protocol.KindGemini,
+			upPath:         "/v1beta/models/m:streamGenerateContent?alt=sse",
+			clientReq:      `{"model":"m","stream":true,"input":"hi"}`,
+			upstreamChunks: geminiUpstreamChunks(),
+			wantClient:     []string{"response.created", "output_text.delta", "Hel", "response.completed"},
+			forbidClient:   []string{`"candidates"`, "chat.completion.chunk", "[DONE]"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -471,8 +653,9 @@ func TestProtocolMatrix_TrueStreamAllDirections(t *testing.T) {
 			path := gotPath
 			upBody := string(gotBody)
 			mu.Unlock()
-			if path != tc.upPath {
-				t.Fatalf("upstream path=%s want %s body=%s", path, tc.upPath, upBody)
+			// Gemini 流式路径带 ?alt=sse，mock 上游只看到 path 部分
+			if wantPath, _, _ := strings.Cut(tc.upPath, "?"); path != wantPath {
+				t.Fatalf("upstream path=%s want %s body=%s", path, wantPath, upBody)
 			}
 			if rec.flushes < 2 {
 				t.Fatalf("want >=2 flushes for true stream, got %d (fake stream?)", rec.flushes)
@@ -509,10 +692,45 @@ func TestProtocolMatrix_SupportsIncrementalAllPairs(t *testing.T) {
 		{protocol.KindOpenAIChat, protocol.KindOpenAIResponses},
 		{protocol.KindOpenAIResponses, protocol.KindOpenAIChat},
 		{protocol.KindOpenAIResponses, protocol.KindAnthropic},
+		{protocol.KindGemini, protocol.KindOpenAIChat},
+		{protocol.KindGemini, protocol.KindOpenAIResponses},
+		{protocol.KindGemini, protocol.KindAnthropic},
+		{protocol.KindOpenAIChat, protocol.KindGemini},
+		{protocol.KindOpenAIResponses, protocol.KindGemini},
+		{protocol.KindAnthropic, protocol.KindGemini},
 	}
 	for _, p := range pairs {
 		if !protocol.SupportsIncrementalStream(p[0], p[1], true) {
 			t.Fatalf("NOT incremental (would fake-stream): %s←%s", p[0], p[1])
+		}
+	}
+}
+
+// geminiUpstreamChunks Gemini 上游 alt=sse 流：思考 → 文本分片 → 带 finishReason 与 usageMetadata 的末块（无终止事件）。
+func geminiUpstreamChunks() []string {
+	return []string{
+		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"think","thought":true}]}}],"modelVersion":"m"}` + "\r\n\r\n",
+		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"}]}}],"modelVersion":"m"}` + "\r\n\r\n",
+		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5},"modelVersion":"m"}` + "\r\n\r\n",
+	}
+}
+
+// assertGeminiBody Gemini 原生请求体：不得带网关注入的 model / stream，且包含给定字段。
+func assertGeminiBody(t *testing.T, raw []byte, keys ...string) {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["model"]; ok {
+		t.Fatalf("gemini body carries model: %s", raw)
+	}
+	if _, ok := m["stream"]; ok {
+		t.Fatalf("gemini body carries stream: %s", raw)
+	}
+	for _, k := range keys {
+		if !strings.Contains(string(raw), `"`+k+`"`) {
+			t.Fatalf("missing %s: %s", k, raw)
 		}
 	}
 }

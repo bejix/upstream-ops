@@ -125,10 +125,14 @@ export function isFixedPriceBilling(m: UpstreamCatalogModel): boolean {
  * 若显示倍率会误导成「免费」。
  */
 export function billingLabel(m: UpstreamCatalogModel): {
-  kind: "expr" | "fixed" | "ratio"
+  kind: "expr" | "fixed" | "price" | "ratio"
   short: string
   detail?: string
 } {
+  // 按标价计费（Sub2API）：billing_brief 为「入 $x · 出 $y /M」，没有倍率口径
+  if (m.billing_mode === "price") {
+    return { kind: "price", short: m.billing_brief || "按标价" }
+  }
   if (m.billing_expr || m.billing_mode === "tiered_expr") {
     return {
       kind: "expr",

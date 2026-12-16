@@ -286,3 +286,41 @@ func TestResponsesToOpenAIStream_ToolNoDuplicateArgs(t *testing.T) {
 		t.Fatalf("incomplete: %s", s)
 	}
 }
+
+func TestResponsesToOpenAIStream_CompletedOutputNotDuplicated(t *testing.T) {
+	// 真实上游的 response.completed 带完整 output：增量已推过文本时不得再补发一遍
+	conv := NewResponsesToOpenAIStream("m")
+	var out strings.Builder
+	for _, ev := range [][2]string{
+		{"response.created", `{"type":"response.created","response":{"id":"r1","model":"m"}}`},
+		{"response.output_text.delta", `{"type":"response.output_text.delta","delta":"你好"}`},
+		{"response.output_text.done", `{"type":"response.output_text.done","text":"你好"}`},
+		{"response.completed", `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}]}}`},
+	} {
+		for _, f := range conv.Feed(ev[0], ev[1]) {
+			out.Write(f)
+		}
+	}
+	s := out.String()
+	if n := strings.Count(s, `"content":"你好"`); n != 1 {
+		t.Fatalf("content emitted %d times, want 1: %s", n, s)
+	}
+	if !strings.Contains(s, `"finish_reason":"stop"`) || !strings.Contains(s, "data: [DONE]") {
+		t.Fatalf("missing finish/DONE: %s", s)
+	}
+}
+
+func TestResponsesToOpenAIStream_CompletedOnlyFallback(t *testing.T) {
+	// 非增量上游：只有 completed 带 output 时仍要兜底输出内容
+	conv := NewResponsesToOpenAIStream("m")
+	var out strings.Builder
+	for _, f := range conv.Feed("response.created", `{"type":"response.created","response":{"id":"r1","model":"m"}}`) {
+		out.Write(f)
+	}
+	for _, f := range conv.Feed("response.completed", `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}]}}`) {
+		out.Write(f)
+	}
+	if s := out.String(); strings.Count(s, `"content":"你好"`) != 1 {
+		t.Fatalf("fallback content missing or duplicated: %s", s)
+	}
+}

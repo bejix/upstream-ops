@@ -2,15 +2,25 @@
 // 内部调用各方向具体实现；gateway 侧通过 protocol_bridge 使用本文件。
 package protocol
 
+import "encoding/json"
+
 // ConvertRequest 按入站/上游协议方向转换请求 body。
 // 无对应转换器时返回原 body 与 converted=false（调用方可仍改 path）。
-// Responses→Anthropic 经 Chat 中间态。
+// Responses→Anthropic 经 Chat 中间态；Gemini 与其它协议互转都以 Chat 为中转。
 func ConvertRequest(inbound, upstream Kind, body []byte, model string, stream bool) (out []byte, converted bool, err error) {
 	in := NormalizeKind(inbound)
 	up := NormalizeKind(upstream)
 	out = body
 
 	switch {
+	case in == KindGemini && up == KindGemini:
+		converted = false
+	case in == KindGemini:
+		out, err = geminiRequestToUpstream(body, up, model, stream)
+		converted = true
+	case up == KindGemini:
+		out, err = requestToGemini(in, body, model, stream)
+		converted = true
 	case IsOpenAIFamily(in) && in != KindOpenAIResponses && up == KindAnthropic:
 		out, err = OpenAIToAnthropicRequest(out, model, stream)
 		converted = true
@@ -56,6 +66,32 @@ func ConvertResponse(inbound, upstream Kind, body []byte, model string) []byte {
 	var out []byte
 	var err error
 	switch {
+	case in == KindGemini && up == KindGemini:
+		return body
+	case in == KindGemini:
+		chat := body
+		switch up {
+		case KindAnthropic:
+			chat, err = AnthropicToOpenAIResponse(body, model)
+		case KindOpenAIResponses:
+			chat, err = ResponsesToOpenAIChatResponse(body, model)
+		}
+		if err == nil {
+			out, err = OpenAIToGeminiResponse(chat, model)
+		}
+	case up == KindGemini:
+		var chat []byte
+		chat, err = GeminiToOpenAIResponse(body, model)
+		if err == nil {
+			switch in {
+			case KindAnthropic:
+				out, err = OpenAIToAnthropicResponse(chat, model)
+			case KindOpenAIResponses:
+				out, err = OpenAIChatToResponsesResponse(chat, model)
+			default:
+				out = chat
+			}
+		}
 	case IsOpenAIFamily(in) && in != KindOpenAIResponses && up == KindAnthropic:
 		out, err = AnthropicToOpenAIResponse(body, model)
 	case in == KindAnthropic && IsOpenAIFamily(up) && up != KindOpenAIResponses:
@@ -104,6 +140,36 @@ func ConvertStreamResponse(
 	}
 
 	switch {
+	case in == KindGemini && up == KindGemini:
+		return body
+	case in == KindGemini:
+		chatSSE := body
+		switch up {
+		case KindAnthropic:
+			chatSSE = AnthropicSSEToOpenAISSE(body, model)
+		case KindOpenAIResponses:
+			chat, err := ResponsesStreamOrJSONToOpenAIChat(body, model)
+			if err != nil {
+				return body
+			}
+			chatSSE = wrapChatAsOpenAISSE(chat)
+		}
+		return ChatSSEToGeminiSSE(chatSSE, model)
+	case up == KindGemini:
+		chatSSE := GeminiSSEToOpenAISSE(body, model)
+		switch in {
+		case KindAnthropic:
+			return OpenAISSEToAnthropicSSE(chatSSE, model)
+		case KindOpenAIResponses:
+			conv := NewChatToResponsesStream(model)
+			var frames [][]byte
+			for _, data := range ChatSSEDataPayloads([][]byte{chatSSE}) {
+				frames = append(frames, conv.FeedData(data)...)
+			}
+			frames = append(frames, conv.Close()...)
+			return JoinSSEFrames(frames)
+		}
+		return chatSSE
 	case IsOpenAIFamily(in) && in != KindOpenAIResponses && up == KindAnthropic:
 		return AnthropicSSEToOpenAISSE(body, model)
 	case in == KindAnthropic && IsOpenAIFamily(up) && up != KindOpenAIResponses:
@@ -136,4 +202,59 @@ func ConvertStreamResponse(
 	default:
 		return body
 	}
+}
+
+// geminiRequestToUpstream Gemini 请求 → 其它上游协议（经 Chat 中转）。
+func geminiRequestToUpstream(body []byte, up Kind, model string, stream bool) ([]byte, error) {
+	chat, err := GeminiToOpenAIRequest(body, model, stream)
+	if err != nil {
+		return nil, err
+	}
+	switch up {
+	case KindOpenAIResponses:
+		return OpenAIChatToResponsesRequest(chat, model, stream)
+	case KindAnthropic:
+		out, err := OpenAIToAnthropicRequest(chat, model, stream)
+		if err != nil {
+			return nil, err
+		}
+		// Chat 只能带档位；Anthropic 的 budget_tokens 直接用 Gemini 原始意图（精确预算，0 为关闭）
+		var in map[string]any
+		_ = json.Unmarshal(body, &in)
+		if intent := GeminiRequestIntent(in); intent.IsSet() {
+			return ApplyReasoningIntent(KindAnthropic, out, intent)
+		}
+		return out, nil
+	default:
+		return chat, nil
+	}
+}
+
+// requestToGemini 其它客户端协议 → Gemini 上游（经 Chat 中转）。
+func requestToGemini(in Kind, body []byte, model string, stream bool) ([]byte, error) {
+	chat := body
+	var intent ReasoningIntent
+	var err error
+	switch in {
+	case KindAnthropic:
+		chat, err = AnthropicToOpenAIRequest(body, model, stream)
+		var raw map[string]any
+		if json.Unmarshal(body, &raw) == nil {
+			intent = AnthropicRequestIntent(raw)
+		}
+	case KindOpenAIResponses:
+		chat, err = ResponsesToOpenAIChatRequest(body, model, stream)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out, err := OpenAIToGeminiRequest(chat, model, stream)
+	if err != nil {
+		return nil, err
+	}
+	// Anthropic 的 budget_tokens / disabled 比 Chat 档位更精确，覆盖一次
+	if intent.IsSet() {
+		return ApplyReasoningIntentForModel(KindGemini, out, intent, model)
+	}
+	return out, nil
 }

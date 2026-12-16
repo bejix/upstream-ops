@@ -75,6 +75,7 @@ type Service struct {
 type modelsCacheEntry struct {
 	at   time.Time
 	body []byte
+	ids  []string
 }
 
 type channelGroupsCacheEntry struct {

@@ -6,16 +6,17 @@ import (
 )
 
 // SupportsIncrementalStream 是否支持事件级增量 SSE 转换（或透传）。
-// 三协议矩阵（Chat / Responses / Anthropic）互转均走真流，禁止假流缓冲。
+// 四协议矩阵（Chat / Responses / Anthropic / Gemini）互转均走真流，禁止假流缓冲。
 func SupportsIncrementalStream(inbound, upstream Kind, converted bool) bool {
 	if !converted {
 		return true
 	}
 	in, up := NormalizeKind(inbound), NormalizeKind(upstream)
-	// 任意 OpenAI Chat / Responses / Anthropic 互转均可增量
-	okIn := in == KindOpenAIChat || in == KindOpenAI || in == KindOpenAIResponses || in == KindAnthropic
-	okUp := up == KindOpenAIChat || up == KindOpenAI || up == KindOpenAIResponses || up == KindAnthropic
-	return okIn && okUp
+	// 任意 OpenAI Chat / Responses / Anthropic / Gemini 互转均可增量（Gemini 与其它协议经 Chat 两级转换）
+	ok := func(k Kind) bool {
+		return k == KindOpenAIChat || k == KindOpenAI || k == KindOpenAIResponses || k == KindAnthropic || k == KindGemini
+	}
+	return ok(in) && ok(up)
 }
 
 // AnthropicToOpenAIStream 将 Anthropic SSE 事件增量转为 OpenAI chat.completion.chunk SSE。

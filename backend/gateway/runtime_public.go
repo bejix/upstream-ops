@@ -2,7 +2,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,12 +27,25 @@ func (rt *Runtime) HandleModels(c *gin.Context) {
 	key, group := auth.Key, auth.Group
 	_ = rt.Keys.TouchLastUsed(key.ID, time.Now())
 
+	_, payload, err := rt.groupModels(c.Request.Context(), group)
+	if err != nil {
+		rt.writeGatewayError(c, protocolOpenAI, http.StatusInternalServerError, "api_error", err.Error())
+		return
+	}
+	c.Data(http.StatusOK, "application/json", payload)
+}
+
+// groupModels 组可见的模型 ID（按 models_mode 聚合）与 OpenAI 列表 JSON，带组级缓存。
+// /v1/models 与 Gemini /v1beta/models 共用。
+func (rt *Runtime) groupModels(ctx context.Context, group *storage.GatewayGroup) ([]string, []byte, error) {
 	rt.modelsCacheMu.Lock()
 	if ent, ok := rt.modelsCache[group.ID]; ok && time.Since(ent.at) < rt.gatewayRuntime().ModelsCacheTTL() {
-		body := ent.body
 		rt.modelsCacheMu.Unlock()
-		c.Data(http.StatusOK, "application/json", body)
-		return
+		ids := ent.ids
+		if ids == nil {
+			ids = modelIDsFromOpenAIList(ent.body)
+		}
+		return ids, ent.body, nil
 	}
 	rt.modelsCacheMu.Unlock()
 
@@ -45,6 +57,7 @@ func (rt *Runtime) HandleModels(c *gin.Context) {
 	}
 	seen := map[string]struct{}{}
 	data := make([]modelObj, 0)
+	ids := make([]string, 0)
 	add := func(id string) {
 		id = strings.TrimSpace(id)
 		if id == "" {
@@ -54,6 +67,7 @@ func (rt *Runtime) HandleModels(c *gin.Context) {
 			return
 		}
 		seen[id] = struct{}{}
+		ids = append(ids, id)
 		data = append(data, modelObj{
 			ID:      id,
 			Object:  "model",
@@ -76,10 +90,9 @@ func (rt *Runtime) HandleModels(c *gin.Context) {
 		// auto / hybrid: live aggregate
 		routes, err := rt.Routes.ListByGroupID(group.ID)
 		if err != nil {
-			rt.writeGatewayError(c, protocolOpenAI, http.StatusInternalServerError, "api_error", err.Error())
-			return
+			return nil, nil, err
 		}
-		groupsByChannel := rt.loadGroupsByChannel(c.Request.Context(), routes)
+		groupsByChannel := rt.loadGroupsByChannel(ctx, routes)
 		candidates := SortRoutes(routes, groupsByChannel, group.RateSortDirection, time.Now(), nil)
 		groupMapping := ParseModelMapping(group.ModelMappingJSON)
 
@@ -103,7 +116,7 @@ func (rt *Runtime) HandleModels(c *gin.Context) {
 				}
 			}
 			// 拉模型：组+路由 UA，空则默认 UA（与模型测试一致；转发仍透传客户端）
-			models, err := rt.fetchUpstreamModels(c.Request.Context(), ch, target.APIKey, rt.resolveAdminUserAgent(group, &route))
+			models, err := rt.fetchUpstreamModelsForProtocol(ctx, ch, target.APIKey, rt.resolveAdminUserAgent(group, &route), rt.routeUpstreamProtocol(&route, target))
 			if err != nil {
 				continue
 			}
@@ -136,9 +149,32 @@ func (rt *Runtime) HandleModels(c *gin.Context) {
 
 	payload, _ := json.Marshal(gin.H{"object": "list", "data": data})
 	rt.modelsCacheMu.Lock()
-	rt.modelsCache[group.ID] = modelsCacheEntry{at: time.Now(), body: payload}
+	rt.modelsCache[group.ID] = modelsCacheEntry{at: time.Now(), body: payload, ids: ids}
 	rt.modelsCacheMu.Unlock()
-	c.Data(http.StatusOK, "application/json", payload)
+	return ids, payload, nil
+}
+
+// modelIDsFromOpenAIList 从缓存的 OpenAI 列表 JSON 取模型 ID。
+func modelIDsFromOpenAIList(body []byte) []string {
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	ids := make([]string, 0, len(parsed.Data))
+	for _, d := range parsed.Data {
+		ids = append(ids, d.ID)
+	}
+	return ids
+}
+
+// fetchUpstreamModelsForProtocol 按路由上游协议拉模型：gemini 走 /v1beta/models，其它走 /v1/models。
+func (rt *Runtime) fetchUpstreamModelsForProtocol(ctx context.Context, ch *storage.Channel, apiKey, userAgent, upstreamProtocol string) ([]string, error) {
+	if upstreamProtocol == storage.GatewayUpstreamProtocolGemini {
+		return rt.fetchGeminiUpstreamModels(ctx, ch, apiKey, userAgent)
+	}
+	return rt.fetchUpstreamModels(ctx, ch, apiKey, userAgent)
 }
 
 // fetchUpstreamModels 拉取上游 /v1/models。
@@ -268,124 +304,6 @@ func (rt *Runtime) HandleUsage(c *gin.Context) {
 		"stats":  stats,
 		"recent": page.Items,
 	})
-}
-
-// HandleGeminiModels GET /v1beta/models
-
-func (rt *Runtime) HandleGeminiModels(c *gin.Context) {
-	// 复用 OpenAI models 列表，包装为 Gemini 风格（简化兼容）
-	reqID := rt.ensureGatewayRequestID(c)
-	auth, err := rt.Authenticate(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"error":                     gin.H{"message": err.Error(), "code": 401},
-			jsonKeyUpstreamOpsRequestID: reqID,
-		})
-		return
-	}
-	// 调内部 HandleModels 逻辑太重，直接读组 models
-	group := auth.Group
-	list := rt.ParseModelsJSON(group.ModelsJSON)
-	models := make([]gin.H, 0, len(list))
-	for _, m := range list {
-		name := "models/" + m.ID
-		models = append(models, gin.H{
-			"name":                       name,
-			"displayName":                m.ID,
-			"supportedGenerationMethods": []string{"generateContent", "countTokens"},
-		})
-	}
-	if len(models) == 0 {
-		// 回退：走上游 /v1/models 聚合
-		rt.HandleModels(c)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"models": models})
-}
-
-// HandleGeminiGenerate POST /v1beta/models/*modelAction
-// 将 Gemini generateContent 粗转为 OpenAI chat 再转发，响应简化回传。
-
-func (rt *Runtime) HandleGeminiGenerate(c *gin.Context) {
-	reqID := rt.ensureGatewayRequestID(c)
-	action := c.Param("modelAction") // e.g. /gemini-pro:generateContent
-	action = strings.TrimPrefix(action, "/")
-	// 解析 model:action
-	modelName := action
-	if i := strings.LastIndex(action, ":"); i >= 0 {
-		modelName = action[:i]
-	}
-	modelName = strings.TrimPrefix(modelName, "models/")
-
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":                     gin.H{"message": "bad body"},
-			jsonKeyUpstreamOpsRequestID: reqID,
-		})
-		return
-	}
-	// contents → messages 粗转
-	var gem map[string]any
-	_ = json.Unmarshal(body, &gem)
-	var messages []any
-	if instruction, ok := gem["systemInstruction"].(map[string]any); ok {
-		var text strings.Builder
-		if parts, ok := instruction["parts"].([]any); ok {
-			for _, part := range parts {
-				partMap, ok := part.(map[string]any)
-				if !ok {
-					continue
-				}
-				if value, ok := partMap["text"].(string); ok {
-					text.WriteString(value)
-				}
-			}
-		}
-		if text.Len() > 0 {
-			messages = append(messages, map[string]any{"role": "system", "content": text.String()})
-		}
-	}
-	if contents, ok := gem["contents"].([]any); ok {
-		for _, raw := range contents {
-			cm, _ := raw.(map[string]any)
-			if cm == nil {
-				continue
-			}
-			role, _ := cm["role"].(string)
-			if role == "model" {
-				role = "assistant"
-			}
-			if role == "" {
-				role = "user"
-			}
-			text := ""
-			if parts, ok := cm["parts"].([]any); ok {
-				var b strings.Builder
-				for _, p := range parts {
-					if pm, ok := p.(map[string]any); ok {
-						if t, ok := pm["text"].(string); ok {
-							b.WriteString(t)
-						}
-					}
-				}
-				text = b.String()
-			}
-			messages = append(messages, map[string]any{"role": role, "content": text})
-		}
-	}
-	if len(messages) == 0 {
-		messages = []any{map[string]any{"role": "user", "content": string(body)}}
-	}
-	chatBody, _ := json.Marshal(map[string]any{
-		"model":    modelName,
-		"messages": messages,
-		"stream":   false,
-	})
-	// 伪造 body 走标准转发
-	c.Request.Body = io.NopCloser(bytes.NewReader(chatBody))
-	c.Request.ContentLength = int64(len(chatBody))
-	rt.HandleForward(c, "/v1/chat/completions", protocol.KindOpenAIChat)
 }
 
 // JSON / Header 中的网关请求 ID 字段（与使用记录 request_id 一致，便于排查）

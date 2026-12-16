@@ -28,6 +28,17 @@ type Scheduler struct {
 	cipher        *crypto.Cipher
 	gatewayResort gatewayRateResortService
 	proxy         config.ProxyConfig
+	modelEvals    modelEvalRunPurger
+}
+
+// modelEvalRunPurger 清理过期的模型测试运行（由 storage.ModelEvals 实现）。
+type modelEvalRunPurger interface {
+	DeleteRunsBefore(before time.Time) (int64, error)
+}
+
+// SetModelEvalRuns 注入模型测试运行仓储，供保留期清理使用。
+func (s *Scheduler) SetModelEvalRuns(p modelEvalRunPurger) {
+	s.modelEvals = p
 }
 
 // gatewayRateResortService 倍率扫描后重排开启了「渠道分组价格倍率重排」的网关组。
@@ -126,7 +137,8 @@ func (s *Scheduler) hasRetention() bool {
 	return r.MonitorLogsDays > 0 ||
 		r.BalanceSnapshotsDays > 0 ||
 		r.NotificationLogsDays > 0 ||
-		r.AnnouncementsDays > 0
+		r.AnnouncementsDays > 0 ||
+		r.ModelEvalRunsDays > 0
 }
 
 // runRetention 按配置删除过期历史。任一表失败不影响其它，全部错误写日志。
@@ -178,6 +190,16 @@ func (s *Scheduler) runRetention() {
 			s.log.Warn("retention announcements failed", "err", err)
 		} else if n > 0 {
 			s.log.Info("retention announcements deleted", "rows", n, "before", cutoff)
+		}
+	}
+
+	if r.ModelEvalRunsDays > 0 && s.modelEvals != nil {
+		cutoff := now.AddDate(0, 0, -r.ModelEvalRunsDays)
+		n, err := s.modelEvals.DeleteRunsBefore(cutoff)
+		if err != nil {
+			s.log.Warn("retention model_eval_runs failed", "err", err)
+		} else if n > 0 {
+			s.log.Info("retention model_eval_runs deleted", "rows", n, "before", cutoff)
 		}
 	}
 }

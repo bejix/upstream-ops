@@ -718,6 +718,31 @@ export default function SettingsPage() {
                     }
                   />
                 </Field>
+                <Field
+                  label="模型测试记录保留天数"
+                  description="模型测试运行及其结果的留存时长，未结束的运行不清理。"
+                >
+                  <Input
+                    type="number"
+                    value={String(form.scheduler.retention.modelEvalRunsDays ?? 0)}
+                    onChange={(e) =>
+                      setForm((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              scheduler: {
+                                ...prev.scheduler,
+                                retention: {
+                                  ...prev.scheduler.retention,
+                                  modelEvalRunsDays: num(e.target.value),
+                                },
+                              },
+                            }
+                          : prev,
+                      )
+                    }
+                  />
+                </Field>
               </div>
             </SectionCard>
           </div>

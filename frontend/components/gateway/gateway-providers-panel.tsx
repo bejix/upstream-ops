@@ -303,7 +303,9 @@ export function GatewayProvidersPanel() {
                             ? "Chat"
                             : p.upstream_protocol === "anthropic"
                               ? "Anthropic"
-                              : "自动"}
+                              : p.upstream_protocol === "gemini"
+                                ? "Gemini"
+                                : "自动"}
                       </TableCell>
                       <TableCell className="tabular-nums text-sm">
                         {p.default_billing_rate}
@@ -458,6 +460,12 @@ export function GatewayProvidersPanel() {
                     <SelectItem value="anthropic" description="/v1/messages">
                       Anthropic
                     </SelectItem>
+                    <SelectItem
+                      value="gemini"
+                      description="/v1beta/models/{model}:generateContent"
+                    >
+                      Gemini
+                    </SelectItem>
                     <SelectItem value="openai" description="兼容，等同 Chat">
                       openai
                     </SelectItem>
@@ -493,6 +501,11 @@ export function GatewayProvidersPanel() {
                     <SelectItem value="x-api-key">仅 x-api-key</SelectItem>
                   </SelectContent>
                 </Select>
+                {form.upstream_protocol === "gemini" ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    Gemini 协议使用 x-goog-api-key；选“仅 Bearer”时改用 Authorization
+                  </p>
+                ) : null}
               </div>
               <div className="flex items-end gap-2 pb-1">
                 <Switch

@@ -530,6 +530,7 @@ func normalizeGatewayRoute(item *GatewayRoute) {
 	case GatewayUpstreamProtocolOpenAIChat,
 		GatewayUpstreamProtocolOpenAIResponses,
 		GatewayUpstreamProtocolAnthropic,
+		GatewayUpstreamProtocolGemini,
 		GatewayUpstreamProtocolAuto:
 		item.UpstreamProtocol = up
 	case "responses":

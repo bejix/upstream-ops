@@ -55,7 +55,7 @@ export function KeysPanel({
               <div>
                 <div className="text-sm font-medium">API 密钥</div>
                 <p className="text-xs text-muted-foreground">
-                  客户端使用组内密钥访问 /v1/*
+                  客户端使用组内密钥访问 /v1/* 与 /v1beta/*
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -170,7 +170,7 @@ export function KeysPanel({
                       colSpan={7}
                       className="text-center text-muted-foreground"
                     >
-                      组内暂无密钥，创建后客户端用该密钥访问 /v1/*
+                      组内暂无密钥，创建后客户端用该密钥访问 /v1/* 与 /v1beta/*
                     </TableCell>
                   </TableRow>
                 )}

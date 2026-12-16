@@ -7,9 +7,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
+
+// usageEndpointMaxRunes 端点字段列宽 128，截断时还要留出省略号的位置。
+// Gemini 端点带模型名，可能超过列宽（MySQL 严格模式会拒绝写入）。
+const usageEndpointMaxRunes = 127
 
 func (rt *Runtime) recordUsage(
 	key *storage.GatewayKey,
@@ -32,13 +37,18 @@ func (rt *Runtime) recordUsage(
 	if priceModel == "" {
 		priceModel = requestedModel
 	}
-	// 对齐 sub2api RecordUsage：OpenAI 总输入含 cache 明细 → 拆互斥桶再计费/落库
-	tokens = SplitOpenAIUsageBuckets(tokens)
+	tokens = usageBucketsForUpstream(tokens, meta.UpstreamProtocol)
 	pricing := rt.Pricing.Resolve(priceModel)
 	if pricing.BillingMode == BillingModeToken && meta.BillingInput.EndpointMode != "" {
 		pricing.BillingMode = meta.BillingInput.EndpointMode
 	}
-	cost := CalculateCostWithBillingInput(pricing, tokens, rate, billingRate, meta.ServiceTier, meta.BillingInput)
+	billingInput := meta.BillingInput
+	billingInput.ReasoningEffort = meta.ReasoningEffort
+	cost := CalculateCostWithBillingInput(pricing, tokens, rate, billingRate, meta.ServiceTier, billingInput)
+	effortMultiplier := cost.ReasoningEffortMultiplier
+	if effortMultiplier <= 0 {
+		effortMultiplier = 1
+	}
 	reqType := storage.GatewayRequestTypeSync
 	if stream {
 		reqType = storage.GatewayRequestTypeStream
@@ -99,44 +109,52 @@ func (rt *Runtime) recordUsage(
 		GatewayProviderID: providerID,
 		ProviderName:      providerName,
 		// 路由快照：保存路由换 id 后历史记录仍可展示
-		SourceAPIKeyID:        sourceKeyID,
-		SourceAPIKeyName:      sourceKeyName,
-		SourceGroupID:         route.SourceGroupID,
-		SourceGroupName:       sourceGroupName,
-		RequestID:             reqID,
-		Attempt:               attempt,
-		AttemptKind:           attemptKind,
-		CooldownUntil:         meta.CooldownUntil,
-		RequestedModel:        requestedModel,
-		UpstreamModel:         upstreamModel,
-		ModelMappingChain:     chain,
-		InboundEndpoint:       meta.InboundEndpoint,
-		UpstreamEndpoint:      meta.UpstreamEndpoint,
-		InboundProtocol:       meta.InboundProtocol,
-		UpstreamProtocol:      meta.UpstreamProtocol,
-		ProtocolConverted:     meta.ProtocolConverted,
-		RequestType:           reqType,
-		ServiceTier:           meta.ServiceTier,
-		ReasoningEffort:       meta.ReasoningEffort,
-		BillingMode:           billingMode,
-		InputTokens:           tokens.InputTokens,
-		OutputTokens:          tokens.OutputTokens,
-		CacheCreationTokens:   tokens.CacheCreationTokens,
-		CacheReadTokens:       tokens.CacheReadTokens,
-		CacheCreation5mTokens: tokens.CacheCreation5mTokens,
-		CacheCreation1hTokens: tokens.CacheCreation1hTokens,
-		ImageOutputTokens:     tokens.ImageOutputTokens,
-		ReasoningTokens:       tokens.ReasoningTokens,
-		InputCost:             cost.InputCost,
-		OutputCost:            cost.OutputCost,
-		CacheCreationCost:     cost.CacheCreationCost,
-		CacheReadCost:         cost.CacheReadCost,
-		ImageOutputCost:       cost.ImageOutputCost,
-		TotalCost:             cost.TotalCost,
-		ActualCost:            cost.ActualCost,
-		AccountStatsCost:      cost.TotalCost,
-		RateMultiplier:        rate,
-		BillingRateMultiplier: billingRate,
+		SourceAPIKeyID:             sourceKeyID,
+		SourceAPIKeyName:           sourceKeyName,
+		SourceGroupID:              route.SourceGroupID,
+		SourceGroupName:            sourceGroupName,
+		RequestID:                  reqID,
+		Attempt:                    attempt,
+		AttemptKind:                attemptKind,
+		CooldownUntil:              meta.CooldownUntil,
+		RequestedModel:             requestedModel,
+		UpstreamModel:              upstreamModel,
+		ModelMappingChain:          chain,
+		InboundEndpoint:            rt.truncateRunes(meta.InboundEndpoint, usageEndpointMaxRunes),
+		UpstreamEndpoint:           rt.truncateRunes(meta.UpstreamEndpoint, usageEndpointMaxRunes),
+		InboundProtocol:            meta.InboundProtocol,
+		UpstreamProtocol:           meta.UpstreamProtocol,
+		ProtocolConverted:          meta.ProtocolConverted,
+		RequestType:                reqType,
+		ServiceTier:                meta.ServiceTier,
+		ReasoningEffort:            meta.ReasoningEffort,
+		BillingMode:                billingMode,
+		InputTokens:                tokens.InputTokens,
+		OutputTokens:               tokens.OutputTokens,
+		CacheCreationTokens:        tokens.CacheCreationTokens,
+		CacheReadTokens:            tokens.CacheReadTokens,
+		CacheCreation5mTokens:      tokens.CacheCreation5mTokens,
+		CacheCreation1hTokens:      tokens.CacheCreation1hTokens,
+		CacheCreation30mTokens:     tokens.CacheCreation30mTokens,
+		CacheCreation12hTokens:     tokens.CacheCreation12hTokens,
+		ImageOutputTokens:          tokens.ImageOutputTokens,
+		ReasoningTokens:            tokens.ReasoningTokens,
+		InputCost:                  cost.InputCost,
+		OutputCost:                 cost.OutputCost,
+		CacheCreationCost:          cost.CacheCreationCost,
+		CacheReadCost:              cost.CacheReadCost,
+		ImageOutputCost:            cost.ImageOutputCost,
+		TotalCost:                  cost.TotalCost,
+		ActualCost:                 cost.ActualCost,
+		PriceSource:                pricing.Source,
+		InputPricePerToken:         cost.InputPrice,
+		OutputPricePerToken:        cost.OutputPrice,
+		CacheReadPricePerToken:     cost.CacheReadPrice,
+		CacheCreationPricePerToken: cost.CacheCreationPrice,
+		ReasoningEffortMultiplier:  effortMultiplier,
+		AccountStatsCost:           cost.TotalCost,
+		RateMultiplier:             rate,
+		BillingRateMultiplier:      billingRate,
 		// 账户侧统计用换算后的有效倍率（与路由计费倍率一致），而非独立默认 1
 		AccountRateMultiplier: rate,
 		Stream:                stream,
@@ -163,3 +181,13 @@ func (rt *Runtime) recordUsage(
 }
 
 // buildUpstreamErrorInfo 从转发失败结果拼装可落库的详细错误（截断上限用默认值，便于单测）。
+
+// usageBucketsForUpstream 把上游 usage 拆成互斥桶再计费/落库。
+// OpenAI / Gemini 的输入 token 含缓存明细，需减去（对齐 sub2api RecordUsage）；
+// Anthropic 的 input_tokens 本身不含 cache_read / cache_creation，原样使用。
+func usageBucketsForUpstream(tokens UsageTokens, upstreamProtocol string) UsageTokens {
+	if protocol.NormalizeKind(protocol.Kind(upstreamProtocol)) == protocolAnthropic {
+		return tokens
+	}
+	return SplitOpenAIUsageBuckets(tokens)
+}

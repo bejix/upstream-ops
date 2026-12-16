@@ -108,10 +108,8 @@ func (s *ResponsesToAnthropicStream) Close() [][]byte {
 		return nil
 	}
 	if !s.messageStartSent {
-		// 空流：仍给最小合法 Anthropic 流，避免客户端挂起
-		frames := s.ensureMessageStart()
-		frames = append(frames, s.finalize("end_turn")...)
-		return frames
+		// 空流不补成功帧：由网关按失败处理（未提交时可故障转移）。
+		return nil
 	}
 	return s.finalize(s.stopReason())
 }
@@ -693,6 +691,8 @@ type ResponsesToOpenAIStream struct {
 	roleSent bool
 	done     bool
 	hasTool  bool
+	// 已通过 output_text.delta 推送过文本（completed 时不再从 output 兜底补发）
+	textSent bool
 	// tool call_id → index
 	toolIndex map[string]int
 	// 已通过 arguments.delta 推送过参数的 call（done 时禁止再推全量，避免客户端拼接重复）
@@ -746,6 +746,7 @@ func (s *ResponsesToOpenAIStream) Feed(eventName, data string) [][]byte {
 		if delta == "" {
 			return nil
 		}
+		s.textSent = true
 		var frames [][]byte
 		frames = append(frames, s.ensureRole()...)
 		frames = append(frames, openAISSEFrame(openaiChunk(s.MsgID, s.Model, map[string]any{"content": delta}, nil)))
@@ -967,12 +968,12 @@ func (s *ResponsesToOpenAIStream) handleCompleted(payload map[string]any) [][]by
 	if s.done {
 		return nil
 	}
-	// 若从未推过内容，从 completed.output 兜底
+	// 增量阶段既没推过文本也没推过工具调用时，才从 completed.output 兜底（非增量上游）
 	if resp, ok := payload["response"].(map[string]any); ok && resp != nil {
 		if id, ok := resp["id"].(string); ok && id != "" {
 			s.MsgID = id
 		}
-		if !s.roleSent || (s.nextTool == 0 && !s.hasTool) {
+		if !s.textSent && !s.hasTool {
 			// 尝试用缓冲路径拼一帧完整 chunk（通过 extract）
 			if chat, err := responsesObjectToOpenAIChat(resp, s.Model); err == nil {
 				// 转成流式末包：用 wrap 逻辑太重，这里直接发 content/tool_calls + finish

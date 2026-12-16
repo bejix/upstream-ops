@@ -40,6 +40,12 @@ export type NotificationEvent =
   | "subscription_weekly_remaining_low"
   | "subscription_monthly_remaining_low"
   | "subscription_expiring"
+  | "model_eval_failed"
+  | "model_eval_recovered"
+  | "model_eval_run_completed"
+  | "model_eval_budget_exceeded"
+  | "model_eval_review_pending"
+  | "model_eval_fingerprint_mismatch"
 
 export interface Channel {
   id: number
@@ -326,6 +332,8 @@ export interface SystemSchedulerRetentionConfig {
   balanceSnapshotsDays: number
   notificationLogsDays: number
   announcementsDays: number
+  /** 模型测试运行记录（含结果）保留天数；未结束的运行不清理。 */
+  modelEvalRunsDays: number
 }
 
 export interface SystemSchedulerConfig {
@@ -611,13 +619,14 @@ export interface GatewaySystemPromptRule {
   key_scope: "all" | "selected"
   key_ids: number[]
 }
-/** 上游协议：auto / OpenAI Chat / OpenAI Responses / Anthropic；openai 为 chat 历史别名 */
+/** 上游协议：auto / OpenAI Chat / OpenAI Responses / Anthropic / Gemini；openai 为 chat 历史别名；auto 不会自动选 gemini */
 export type GatewayUpstreamProtocol =
   | "auto"
   | "openai"
   | "openai_chat"
   | "openai_responses"
   | "anthropic"
+  | "gemini"
 
 export interface GatewayGroup {
   id: number
@@ -879,8 +888,11 @@ export interface GatewayUsageLog {
   cache_read_tokens: number
   cache_creation_5m_tokens?: number
   cache_creation_1h_tokens?: number
+  /** OpenAI 缓存写入 TTL 拆分（30m 与 12h 互斥） */
+  cache_creation_30m_tokens?: number
+  cache_creation_12h_tokens?: number
   image_output_tokens?: number
-  /** 推理 token（含在 output 计费内，仅展示） */
+  /** 推理 token（含在 output 内；价目有不同推理单价时单独计价） */
   reasoning_tokens?: number
   input_cost: number
   output_cost: number
@@ -889,6 +901,13 @@ export interface GatewayUsageLog {
   image_output_cost?: number
   total_cost: number
   actual_cost: number
+  /** 计费单价快照（USD/token，已含长上下文分档与 service tier） */
+  price_source?: string
+  input_price_per_token?: number
+  output_price_per_token?: number
+  cache_read_price_per_token?: number
+  cache_creation_price_per_token?: number
+  reasoning_effort_multiplier?: number
   account_stats_cost?: number
   rate_multiplier: number
   billing_rate_multiplier: number
@@ -962,6 +981,11 @@ export interface ModelPriceOverride {
   output_price_per_token: number
   cache_creation_price_per_token: number
   cache_read_price_per_token: number
+  cache_creation_1h_price_per_token: number
+  cache_creation_12h_price_per_token: number
+  reasoning_price_per_token: number
+  /** 如 {"high":1.2}；未配置的推理等级按 1 倍 */
+  reasoning_effort_multipliers_json: string
   per_request_price: number
   pricing_tiers_json: string
   image_price_1k: number
@@ -982,4 +1006,331 @@ export interface ModelDefaultPrice {
   output_price_per_token: number
   cache_creation_price_per_token: number
   cache_read_price_per_token: number
+  /** models.dev:<平台>/<模型>[+litellm] / litellm / fallback */
+  source: string
+  /** >0 表示超过上下文阈值后整单按更高档价计费 */
+  context_tier_count: number
+}
+
+// ---------- 模型测试 ----------
+
+export type ModelEvalProtocol = "chat" | "responses" | "anthropic"
+export type ModelEvalNotifyPolicy = "on_change" | "on_fail" | "always" | "never"
+export type ModelEvalRunStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "partial"
+  | "failed"
+  | "canceled"
+  | "budget_exceeded"
+export type ModelEvalResultStatus = "pass" | "fail" | "error" | "pending_review" | "skipped" | "info"
+
+export interface ModelEvalCase {
+  id: number
+  key: string
+  name: string
+  description: string
+  kind: string
+  builtin: boolean
+  version: number
+  prompt: string
+  prompt_sha256: string
+  system_prompt: string
+  judge_type: string
+  judge_config: string
+  max_output_tokens: number
+  temperature?: number | null
+  stream: boolean
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface ModelEvalRunSpec {
+  gateway_key_id: number
+  models: string[]
+  case_ids: number[]
+  protocols: ModelEvalProtocol[]
+  efforts: string[]
+  repeat: number
+  concurrency: number
+  timeout_sec: number
+  max_items: number
+  max_cost_usd: number
+  /** 指纹用例的期望模型族（空 = 只记录，不计入通过率） */
+  fingerprint_expect?: string[]
+  /** 期望命中前 K 名（0 = 只看 Top-1） */
+  fingerprint_top_k?: number
+}
+
+export interface ModelEvalPlan {
+  id: number
+  name: string
+  enabled: boolean
+  gateway_key_id: number
+  gateway_group_id: number
+  models: string[]
+  case_ids: number[]
+  protocols: ModelEvalProtocol[]
+  efforts: string[]
+  repeat: number
+  concurrency: number
+  timeout_sec: number
+  cron_spec: string
+  timezone: string
+  next_run_at?: string | null
+  last_run_at?: string | null
+  last_run_id: number
+  max_items_per_run: number
+  max_cost_per_run_usd: number
+  notify_policy: ModelEvalNotifyPolicy
+  consecutive_fail_limit: number
+  consecutive_fails: number
+  disabled_reason: string
+  fingerprint_expect: string[]
+  fingerprint_top_k: number
+  high_cost_effort: boolean
+  item_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ModelEvalPlanInput extends ModelEvalRunSpec {
+  name: string
+  enabled: boolean
+  cron_spec: string
+  timezone: string
+  notify_policy: ModelEvalNotifyPolicy
+  consecutive_fail_limit: number
+}
+
+export interface ModelEvalRun {
+  id: number
+  plan_id?: number | null
+  plan_name: string
+  trigger: "manual" | "schedule" | "api"
+  status: ModelEvalRunStatus
+  gateway_key_id: number
+  gateway_group_id: number
+  config_snapshot: string
+  total: number
+  done: number
+  passed: number
+  failed: number
+  errored: number
+  pending_review: number
+  skipped: number
+  info: number
+  warnings: number
+  input_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  estimated_cost: number
+  max_cost: number
+  total_cost: number
+  actual_cost: number
+  error?: string
+  cancel_requested: boolean
+  heartbeat_at?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ModelEvalVerdict {
+  status: ModelEvalResultStatus
+  score?: number
+  needs_review?: boolean
+  detail?: Record<string, unknown>
+}
+
+export interface ModelEvalResult {
+  id: number
+  run_id: number
+  plan_id: number
+  case_id: number
+  case_key: string
+  case_version: number
+  model: string
+  protocol: ModelEvalProtocol
+  reasoning_effort: string
+  effort_echo: string
+  effort_mismatch: boolean
+  repeat_index: number
+  request_id: string
+  status: ModelEvalResultStatus
+  verdict?: string
+  warning?: string
+  output_text?: string
+  reasoning_text?: string
+  raw_output?: string
+  output_truncated: boolean
+  output_sha256: string
+  finish_reason: string
+  http_status: number
+  error_type: string
+  error_message: string
+  input_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  cache_read_tokens: number
+  total_cost: number
+  actual_cost: number
+  estimated_cost: number
+  duration_ms: number
+  first_token_ms?: number | null
+  client_duration_ms: number
+  client_first_token_ms?: number | null
+  tps?: number | null
+  tps_includes_first_token: boolean
+  stream: boolean
+  upstream_model: string
+  upstream_protocol: string
+  provider_name: string
+  source_group_name: string
+  route_id: number
+  channel_id: number
+  gateway_provider_id: number
+  attempt_count: number
+  needs_review: boolean
+  review_passed?: boolean | null
+  review_score?: number | null
+  review_note?: string
+  reviewed_by?: string
+  reviewed_at?: string | null
+  fingerprint_top1?: string
+  started_at?: string | null
+  created_at: string
+}
+
+export interface ModelEvalReviewInput {
+  passed: boolean
+  score?: number | null
+  note: string
+}
+
+export interface ModelEvalPendingReviews {
+  items: ModelEvalResult[]
+  total: number
+}
+
+export interface ModelEvalFingerprintCandidate {
+  rank: number
+  model: string
+  display_name: string
+  family: string
+  family_name: string
+  score: number
+  probability?: number | null
+}
+
+export interface ModelEvalFingerprintData {
+  configured: boolean
+  dir: string
+  auto_download: boolean
+  sources: string[]
+  present: boolean
+  loaded: boolean
+  detector_sha256?: string
+  bank_built_at?: string
+  source_note: string
+  license_note: string
+  tokenizer_note: string
+  note: string
+}
+
+export interface ModelEvalItemEstimate {
+  model: string
+  case_key: string
+  protocol: string
+  effort: string
+  input_tokens: number
+  output_tokens: number
+  cost: number
+  from_history: boolean
+  priced: boolean
+}
+
+export interface ModelEvalEstimate {
+  items: number
+  max_items: number
+  total_cost: number
+  from_history: number
+  unpriced_models: string[]
+  groups: ModelEvalItemEstimate[]
+  max_cost_usd: number
+  exceeds_max_cost: boolean
+  daily_budget_usd: number
+  daily_spent_usd: number
+  exceeds_daily_budget: boolean
+  high_cost_effort: boolean
+}
+
+export interface ModelEvalEffortOption {
+  value: string
+  label: string
+  high_cost: boolean
+  budget_tokens: number
+}
+
+export interface ModelEvalKeyOption {
+  id: number
+  name: string
+  key_prefix: string
+  group_id: number
+  group_name: string
+  active: boolean
+  models: string[]
+}
+
+export interface ModelEvalOptions {
+  efforts: ModelEvalEffortOption[]
+  protocols: ModelEvalProtocol[]
+  judge_types: string[]
+  notify_policies: ModelEvalNotifyPolicy[]
+  gateway_keys: ModelEvalKeyOption[]
+  min_cron_interval_minutes: number
+  user_agent: string
+}
+
+export interface ModelEvalSettings {
+  daily_budget_usd: number
+  max_items_per_run: number
+  updated_at?: string
+}
+
+export interface ModelEvalSummaryCell {
+  model: string
+  case_key: string
+  total: number
+  passed: number
+  failed: number
+  errored: number
+  pending_review: number
+  info: number
+  avg_first_token_ms?: number | null
+  avg_tps?: number | null
+  avg_duration_ms?: number | null
+  actual_cost: number
+  last_status: ModelEvalResultStatus
+  last_result_id: number
+  last_at: string
+}
+
+export interface ModelEvalSummary {
+  days: number
+  models: string[]
+  cases: string[]
+  cells: ModelEvalSummaryCell[]
+  daily_spent_usd: number
+  settings: ModelEvalSettings
+  pending_review_total: number
+}
+
+export interface ModelEvalStreamEvent {
+  type: "progress" | "done"
+  run: ModelEvalRun
+  results: ModelEvalResult[]
 }

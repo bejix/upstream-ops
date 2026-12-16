@@ -256,7 +256,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             if (!credField) {
               throw new Error(
                 form.newapi_token_kind === "access_token"
-                  ? "NewAPI token 模式必须填写系统访问令牌"
+                  ? "NewAPI token 模式必须填写访问令牌"
                   : "NewAPI token 模式必须填写 Cookie",
               )
             }
@@ -585,12 +585,12 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                             : "text-muted-foreground hover:bg-muted",
                         )}
                       >
-                        系统访问令牌
+                        访问令牌
                       </button>
                     </div>
                     <p className="text-[11px] text-muted-foreground">
                       {form.newapi_token_kind === "access_token"
-                        ? "对应 NewAPI 个人设置页生成的「系统访问令牌」(user.access_token)，请求走 Authorization 头。"
+                        ? "新版 NewAPI 为「安全设置 / 访问令牌」创建的 nap_… 令牌，旧版为个人设置页的 32 位系统访问令牌；请求走 Authorization 头。"
                         : "浏览器登录后的整段 Cookie，典型形如 session=MTc4...; ..."}
                     </p>
                   </div>
@@ -618,7 +618,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                   ) : (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <Label htmlFor="newapi-access-token">系统访问令牌</Label>
+                        <Label htmlFor="newapi-access-token">访问令牌</Label>
                         <NewAPITokenHelp kind="access_token" />
                       </div>
                       <Textarea
@@ -626,7 +626,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                         placeholder={
                           isEdit
                             ? "留空 = 不修改；填写则覆盖原令牌"
-                            : "粘贴 NewAPI 生成的 32 位系统访问令牌"
+                            : "粘贴 nap_ 开头的访问令牌（旧版站点为 32 位系统访问令牌）"
                         }
                         value={form.newapi_access_token}
                         onChange={(e) =>
@@ -1016,11 +1016,11 @@ function NewAPITokenHelp({ kind = "cookie" }: { kind?: "cookie" | "access_token"
       <PopoverContent className="w-80 text-xs" align="end">
         {kind === "access_token" ? (
           <>
-            <p className="font-medium text-foreground">获取系统访问令牌</p>
+            <p className="font-medium text-foreground">获取访问令牌</p>
             <ol className="mt-1 ml-4 list-decimal space-y-0.5 text-muted-foreground">
-              <li>在浏览器登录 NewAPI 站点，进入「个人设置」页</li>
-              <li>找到「生成的系统访问令牌」区块</li>
-              <li>点击生成并复制这串 32 位令牌（即 user.access_token）</li>
+              <li>在浏览器登录 NewAPI 站点，进入「安全设置 / 访问令牌」</li>
+              <li>新建令牌并勾选作用域：profile:read、api_key:read/write/reveal、usage:read、wallet:read/write</li>
+              <li>复制 nap_ 开头的令牌；旧版站点仍在「个人设置」生成 32 位系统访问令牌</li>
             </ol>
             <p className="mt-2 text-muted-foreground">
               connector 用 <span className="font-mono text-foreground">Authorization</span> 头携带此令牌，不再依赖 Cookie 续期。

@@ -23,9 +23,24 @@ func (svc *Service) prepareUpstreamRequest(
 	stream bool,
 	inboundPath string,
 ) (fwd []byte, upstreamPath string, converted bool, err error) {
+	fwd, upstreamPath, converted, err = svc.prepareUpstreamRequestBody(body, inbound, upstream, model, stream, inboundPath)
+	if err == nil && protocol.NormalizeKind(upstream) == protocol.KindGemini && !protocol.IsPassthroughEndpoint(inboundPath) {
+		// Gemini 的模型名与流式在 URL 上，body 里网关注入的 model / stream 必须去掉
+		fwd = protocol.StripGeminiTransportFields(fwd)
+	}
+	return fwd, upstreamPath, converted, err
+}
+
+func (svc *Service) prepareUpstreamRequestBody(
+	body []byte,
+	inbound, upstream protocolKind,
+	model string,
+	stream bool,
+	inboundPath string,
+) (fwd []byte, upstreamPath string, converted bool, err error) {
 	in := protocol.NormalizeKind(inbound)
 	up := protocol.NormalizeKind(upstream)
-	upstreamPath = protocol.PathFor(up, inboundPath)
+	upstreamPath = protocol.UpstreamPath(up, inboundPath, model, stream)
 	fwd = RewriteModelInBody(body, model)
 	if !protocol.NeedsBodyConvert(in, up) {
 		// 同形态：仍可能需要改 path（例如入站 chat、上游 responses 不走这里）
@@ -76,7 +91,7 @@ func (svc *Service) prepareUpstreamRequestWithToolBridge(
 	in := protocol.NormalizeKind(inbound)
 	up := protocol.NormalizeKind(upstream)
 	if in != protocol.KindOpenAIResponses || protocol.IsPassthroughEndpoint(inboundPath) ||
-		(up != protocol.KindOpenAIChat && up != protocol.KindOpenAI && up != protocol.KindAnthropic) {
+		(up != protocol.KindOpenAIChat && up != protocol.KindOpenAI && up != protocol.KindAnthropic && up != protocol.KindGemini) {
 		fwd, upstreamPath, converted, err = svc.prepareUpstreamRequest(body, inbound, upstream, model, stream, inboundPath)
 		return
 	}
@@ -91,9 +106,12 @@ func (svc *Service) prepareUpstreamRequestWithToolBridge(
 		return nil, "", false, protocol.ResponsesToolBridge{}, convErr
 	}
 	bridge = builtBridge
-	if up == protocol.KindAnthropic {
+	switch up {
+	case protocol.KindAnthropic:
 		fwd, err = protocol.OpenAIToAnthropicRequest(chat, model, stream)
-	} else {
+	case protocol.KindGemini:
+		fwd, err = protocol.OpenAIToGeminiRequest(chat, model, stream)
+	default:
 		fwd = chat
 	}
 	if err != nil {
@@ -102,7 +120,7 @@ func (svc *Service) prepareUpstreamRequestWithToolBridge(
 	if stream && (up == protocol.KindOpenAIChat || up == protocol.KindOpenAI) {
 		fwd = EnsureStreamUsageOption(fwd, stream)
 	}
-	return fwd, protocol.PathFor(up, inboundPath), true, bridge, nil
+	return fwd, protocol.UpstreamPath(up, inboundPath, model, stream), true, bridge, nil
 }
 
 // convertUpstreamResponse 将上游响应转回客户端协议。
@@ -142,6 +160,8 @@ func (svc *Service) convertUpstreamResponseWithToolBridge(
 			chat = respBody
 		case protocol.KindAnthropic:
 			chat, err = protocol.AnthropicToOpenAIResponse(respBody, model)
+		case protocol.KindGemini:
+			chat, err = protocol.GeminiToOpenAIResponse(respBody, model)
 		}
 		if err == nil && len(chat) > 0 {
 			if out, convErr := protocol.OpenAIChatToResponsesResponseWithToolBridge(chat, model, bridge); convErr == nil {
@@ -277,7 +297,8 @@ func (svc *Service) parseUsageByKind(body []byte, stream bool, kind protocolKind
 	return ParseUsage(body, stream, kind)
 }
 
-func (svc *Service) convertErrorBody(body []byte, client, upstream protocolKind, converted bool) []byte {
+// convertErrorBody 上游错误体转回客户端协议；status 为上游 HTTP 状态码（Gemini 错误体需要 code / status）。
+func (svc *Service) convertErrorBody(body []byte, client, upstream protocolKind, converted bool, status int) []byte {
 	if !converted {
 		return body
 	}
@@ -285,6 +306,23 @@ func (svc *Service) convertErrorBody(body []byte, client, upstream protocolKind,
 	up := protocol.NormalizeKind(upstream)
 	if in == up {
 		return body
+	}
+	// 任意上游错误 → Gemini 客户端：{"error":{"code","message","status"}}
+	if in == protocol.KindGemini {
+		return protocol.OpenAIErrorToGemini(body, status)
+	}
+	// Gemini 上游错误 → 其它客户端：先转成 OpenAI 错误体，Anthropic 客户端再包一层
+	if up == protocol.KindGemini {
+		openAIErr, err := protocol.GeminiErrorToOpenAI(body)
+		if err != nil {
+			return body
+		}
+		if in == protocol.KindAnthropic {
+			if out, err := protocol.OpenAIToAnthropicResponse(openAIErr, ""); err == nil {
+				return out
+			}
+		}
+		return openAIErr
 	}
 	// Anthropic 上游错误 → OpenAI 族客户端
 	if protocol.IsOpenAIFamily(in) && up == protocol.KindAnthropic {

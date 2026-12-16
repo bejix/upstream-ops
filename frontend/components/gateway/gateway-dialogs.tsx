@@ -1274,7 +1274,7 @@ export function DefaultsPriceDialog({
         <DialogHeader className="shrink-0">
           <DialogTitle>系统默认价</DialogTitle>
           <DialogDescription>
-            内置价目表（LiteLLM + 硬编码回退，只读）。可将一行「用作覆盖」填入表单后保存。
+            官方参考价（models.dev 优先，缺失字段与图片类模型由 LiteLLM 补，最后是硬编码回退，只读）。可将一行「用作覆盖」填入表单后保存。
             {!defaultsLoading && defaultPrices.length > 0
               ? ` 当前 ${defaultPrices.length} 条。`
               : null}
@@ -1308,6 +1308,7 @@ export function DefaultsPriceDialog({
                   <TableHead>In $/MTok</TableHead>
                   <TableHead>Out $/MTok</TableHead>
                   <TableHead>Cache C/R</TableHead>
+                  <TableHead>来源</TableHead>
                   <TableHead />
                 </TableRow>
               </TableHeader>
@@ -1325,6 +1326,10 @@ export function DefaultsPriceDialog({
                       {perTokenToMTok(p.cache_creation_price_per_token)} /{" "}
                       {perTokenToMTok(p.cache_read_price_per_token)}
                     </TableCell>
+                    <TableCell className="text-[11px] text-muted-foreground">
+                      {p.source}
+                      {p.context_tier_count > 0 ? " · 长上下文分档" : null}
+                    </TableCell>
                     <TableCell>
                       <Button
                         size="sm"
@@ -1338,7 +1343,7 @@ export function DefaultsPriceDialog({
                 ))}
                 {defaultPrices.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={5} className="text-center text-muted-foreground">
+                    <TableCell colSpan={6} className="text-center text-muted-foreground">
                       无匹配模型（可清空搜索后重试）
                     </TableCell>
                   </TableRow>

@@ -42,7 +42,8 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 		// 仅透传；若路由强制 anthropic 则报错
 	}
 
-	requestedModel := ExtractModelFromBody(body)
+	// 模型名后缀 model(high) / model(16384)：剥掉后再做路由匹配、映射与计价，后缀作为最高优先级的推理意图
+	requestedModel, suffixIntent := protocol.ParseReasoningSuffix(ExtractModelFromBody(body))
 	body, err = rt.applyServiceTierRules(group, key, kind, requestedModel, body)
 	if err != nil {
 		rt.writeGatewayError(c, kind, http.StatusForbidden, "permission_error", err.Error())
@@ -129,9 +130,17 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 			upstreamModel = requestedModel
 		}
 		// 映射后的上游模型可能是 kimi/glm 等；thinking 开了但无档位时补 high
+		// 映射目标也可以带后缀（如 claude-opus-4-6(high)），优先于客户端后缀
+		attemptIntent := suffixIntent
+		if base, intent := protocol.ParseReasoningSuffix(upstreamModel); intent.IsSet() {
+			upstreamModel, attemptIntent = base, intent
+		}
 		attemptReasoningEffort := ApplyThinkingEnabledEffortFallback(
 			reasoningEffort, thinkingEnabled, upstreamModel, requestedModel,
 		)
+		if attemptIntent.IsSet() {
+			attemptReasoningEffort = attemptIntent.Label()
+		}
 
 		// 当前路由已进 exclude：失败后是否还有可顺延的其它路由。
 		// 没有下家时关闭首字超时，最后一枪老实等上游，而不是再掐 30s 直接 502。
@@ -173,19 +182,12 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 			rt.applyRouteUserAgent(target, group, &route)
 
 			// 协议：路由显式优先；route=auto 且为 provider 时用 provider 默认
-			routeProto := rt.normalizeUpstreamProtocol(route.UpstreamProtocol)
-			if route.NormalizeSourceKind() == storage.GatewayRouteSourceProvider &&
-				routeProto == storage.GatewayUpstreamProtocolAuto &&
-				target.Provider != nil {
-				if p := rt.normalizeProviderProtocol(target.Provider.UpstreamProtocol); p != storage.GatewayUpstreamProtocolAuto {
-					routeProto = p
-				}
-			}
+			routeProto := rt.routeUpstreamProtocol(&route, target)
 			upstreamKind := protocol.ResolveUpstream(routeProto, kind, upstreamModel)
 
 			// legacy completions 不跨协议
 			if protocol.IsOpenAIFamily(kind) && strings.Contains(path, "/completions") && !strings.Contains(path, "/chat/") {
-				if upstreamKind == protocolAnthropic || upstreamKind == protocol.KindOpenAIResponses {
+				if upstreamKind == protocolAnthropic || upstreamKind == protocol.KindOpenAIResponses || upstreamKind == protocol.KindGemini {
 					rt.writeGatewayError(c, kind, http.StatusBadRequest, "invalid_request_error",
 						"protocol conversion for /v1/completions is not supported; use /v1/chat/completions")
 					return
@@ -194,6 +196,9 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 			}
 
 			fwdBody, upstreamPath, converted, toolBridge, convErr := rt.prepareUpstreamRequestWithToolBridge(body, kind, upstreamKind, upstreamModel, stream, path)
+			if convErr == nil && attemptIntent.IsSet() && !protocol.IsPassthroughEndpoint(path) {
+				fwdBody, convErr = protocol.ApplyReasoningIntentForModel(upstreamKind, fwdBody, attemptIntent, upstreamModel)
+			}
 			if convErr != nil {
 				rt.writeGatewayError(c, kind, http.StatusBadRequest, "invalid_request_error", "protocol convert failed: "+convErr.Error())
 				return
@@ -360,7 +365,7 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 					lastErr = fwdErr
 				} else {
 					lastStatus = status
-					lastBody = rt.convertErrorBody(respBody, kind, upstreamKind, converted)
+					lastBody = rt.convertErrorBody(respBody, kind, upstreamKind, converted, status)
 					lastErr = fmt.Errorf("upstream status %d: %s", status, errInfo.Summary)
 				}
 				// 最后一次同路由尝试失败才进入冷却（客户端取消 / 重试关闭时不写冷却）
@@ -406,7 +411,7 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 			// 默认 4xx（非 429）不重试不顺延，直接回显；组开启 failover_on_4xx 时已在上方 isFailoverStatus 分支处理。
 			if status >= 400 {
 				errInfo := rt.buildUpstreamErrorInfoCfg(rt.gatewayRuntime(), nil, status, respHeaders, respBody, upstreamFullURL, c.Request.Method)
-				clientBody := rt.convertErrorBody(respBody, kind, upstreamKind, converted)
+				clientBody := rt.convertErrorBody(respBody, kind, upstreamKind, converted, status)
 				clientBody = rt.injectUpstreamOpsRequestID(clientBody, reqID)
 				rt.copyResponseHeaders(c.Writer.Header(), respHeaders)
 				c.Writer.Header().Del("Content-Length")

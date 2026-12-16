@@ -2,6 +2,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,21 +29,68 @@ func (rt *Runtime) parseSSEEventLines(lines []string) (eventName, data string) {
 	return eventName, data
 }
 
-// sseEventHasPayload 判断 SSE 事件是否包含可提交的有效载荷（非纯注释）。
+// sseEventHasPayload 判断 SSE 事件是否包含可提交的有效载荷：只认 SSE 字段行。
+// 纯注释（:PING）和非 SSE 文本（例如状态码 200 却返回的 JSON 错误体）都不算，
+// 这样 commit 前遇到它们仍可 retry/failover。
 func (rt *Runtime) sseEventHasPayload(lines []string) bool {
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, ":") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "event:") || strings.HasPrefix(trimmed, "data:") ||
-			strings.HasPrefix(trimmed, "id:") || strings.HasPrefix(trimmed, "retry:") {
+		if sseFieldLine(strings.TrimSpace(line)) {
 			return true
 		}
-		// 非注释、非空行：视为有效
-		return true
 	}
 	return false
+}
+
+func sseFieldLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "event:") || strings.HasPrefix(trimmed, "data:") ||
+		strings.HasPrefix(trimmed, "id:") || strings.HasPrefix(trimmed, "retry:")
+}
+
+// maxNonSSEErrorText 留存上游非 SSE 文本的上限，用于错误详情与故障转移判断。
+const maxNonSSEErrorText = 2048
+
+// appendNonSSEText 把事件中既不是 SSE 字段也不是注释的行追加到 buf（上限 maxNonSSEErrorText）。
+func appendNonSSEText(buf *bytes.Buffer, lines []string) {
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, ":") || sseFieldLine(trimmed) {
+			continue
+		}
+		left := maxNonSSEErrorText - buf.Len()
+		if left <= 0 {
+			return
+		}
+		if buf.Len() > 0 {
+			buf.WriteByte('\n')
+			left--
+		}
+		if len(trimmed) > left {
+			trimmed = trimmed[:left]
+		}
+		buf.WriteString(trimmed)
+	}
+}
+
+// sseBodyHasData 整包响应里是否至少有一个带内容的 data 事件（[DONE] 不算）。
+func sseBodyHasData(body []byte) bool {
+	for _, line := range strings.Split(string(body), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "data:") {
+			continue
+		}
+		if payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")); payload != "" && payload != "[DONE]" {
+			return true
+		}
+	}
+	return false
+}
+
+// emptyUpstreamStreamError 上游 2xx 却没有任何 SSE 事件时的错误；带上留存的非 SSE 文本。
+func emptyUpstreamStreamError(nonSSE []byte) error {
+	if text := strings.TrimSpace(string(nonSSE)); text != "" {
+		return fmt.Errorf("%w: %s", errEmptyUpstreamStream, text)
+	}
+	return errEmptyUpstreamStream
 }
 
 // sseFrameIsTerminal 判断已写出（或即将写出）的 SSE 帧是否为客户端侧流结束标记。
@@ -110,6 +158,11 @@ func (rt *Runtime) upstreamSSETerminal(eventName, data string, kind protocolKind
 			return true, true, ""
 		case "error":
 			return true, false, sseErrorMessage(payload, "upstream stream failed")
+		}
+	case protocol.KindGemini:
+		// Gemini 流以 finishReason 末块收尾、没有终止事件（EOF 时再判定）；中途可能直接推 {"error":{...}}
+		if msg, ok := protocol.GeminiChunkError(data); ok {
+			return true, false, msg
 		}
 	default:
 		switch name {
@@ -213,7 +266,14 @@ func (rt *Runtime) writeStreamTerminalError(c *gin.Context, kind protocolKind, e
 		message = errType
 	}
 	var payload []byte
-	if protocol.NormalizeKind(kind) == protocol.KindAnthropic {
+	if protocol.NormalizeKind(kind) == protocol.KindGemini {
+		code := http.StatusInternalServerError
+		if errType == "stream_timeout" {
+			code = http.StatusGatewayTimeout
+		}
+		body, _ := json.Marshal(map[string]any{"error": protocol.GeminiErrorObject(code, message)})
+		payload = []byte(fmt.Sprintf("data: %s\n\n", body))
+	} else if protocol.NormalizeKind(kind) == protocol.KindAnthropic {
 		body, _ := json.Marshal(map[string]any{
 			"type": "error",
 			"error": map[string]string{
@@ -258,7 +318,9 @@ func (rt *Runtime) mergeStreamUsage(dst *UsageTokens, data string, kind protocol
 		return
 	}
 	var u UsageTokens
-	if protocol.NormalizeKind(kind) == protocol.KindAnthropic {
+	if protocol.NormalizeKind(kind) == protocol.KindGemini {
+		u = ParseGeminiUsage([]byte(data))
+	} else if protocol.NormalizeKind(kind) == protocol.KindAnthropic {
 		u = ParseAnthropicUsage([]byte(data))
 		// Anthropic SSE 中 usage 常嵌在 message_start / message_delta
 		if !usageNonEmpty(u) {

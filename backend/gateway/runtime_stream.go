@@ -63,7 +63,7 @@ func (rt *Runtime) buildUpstreamHTTPRequest(
 		if v := inHeader.Get("anthropic-beta"); v != "" {
 			req.Header.Set("anthropic-beta", v)
 		}
-	} else {
+	} else if upKind != protocol.KindGemini {
 		if v := inHeader.Get("OpenAI-Beta"); v != "" {
 			req.Header.Set("OpenAI-Beta", v)
 		}
@@ -75,10 +75,17 @@ func (rt *Runtime) buildUpstreamHTTPRequest(
 	if target.Provider != nil {
 		authStyle = rt.normalizeProviderAuthStyle(target.Provider.AuthStyle)
 	}
-	switch authStyle {
-	case storage.GatewayProviderAuthBearer:
+	switch {
+	case upKind == protocol.KindGemini:
+		// Gemini 原生 API 用 x-goog-api-key；直连渠道显式选 bearer 时（部分 Gemini 中转站）改用 Authorization
+		if authStyle == storage.GatewayProviderAuthBearer {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		} else {
+			req.Header.Set("x-goog-api-key", apiKey)
+		}
+	case authStyle == storage.GatewayProviderAuthBearer:
 		req.Header.Set("Authorization", "Bearer "+apiKey)
-	case storage.GatewayProviderAuthXAPIKey:
+	case authStyle == storage.GatewayProviderAuthXAPIKey:
 		req.Header.Set("x-api-key", apiKey)
 	default:
 		req.Header.Set("Authorization", "Bearer "+apiKey)
@@ -269,6 +276,11 @@ func (rt *Runtime) forwardStreamBufferedWithToolBridge(
 		return streamAttemptResult{Status: status, Headers: headers, Body: data, FirstTokenMS: ft, Err: readErr}
 	}
 	data = append(data, rest...)
+	if !sseBodyHasData(data) {
+		var nonSSE bytes.Buffer
+		appendNonSSEText(&nonSSE, strings.Split(string(data), "\n"))
+		return streamAttemptResult{Status: status, Headers: headers, Body: nonSSE.Bytes(), FirstTokenMS: ft, Err: emptyUpstreamStreamError(nonSSE.Bytes())}
+	}
 
 	tokens := rt.parseUsageByKind(data, true, upstream)
 	clientBody := rt.convertUpstreamResponseWithToolBridge(data, inbound, upstream, model, true, converted, bridge)
@@ -352,9 +364,32 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		resp2oai  *protocol.ResponsesToOpenAIStream
 		anth2resp *protocol.AnthropicToResponsesStream
 		chat2resp *protocol.ChatToResponsesStream
+		// Gemini 与其它协议经 Chat 两级转换：gem2chat 为第一级，chat2gem 为第二级
+		gem2chat *protocol.GeminiToOpenAIStream
+		chat2gem *protocol.ChatToGeminiStream
 	)
 	if converted {
 		switch {
+		case clientKind == protocol.KindGemini && (upKind == protocol.KindOpenAIChat || upKind == protocol.KindOpenAI):
+			// Gemini ← Chat
+			chat2gem = protocol.NewChatToGeminiStream(model)
+		case clientKind == protocol.KindGemini && upKind == protocol.KindAnthropic:
+			// Gemini ← Chat ← Anthropic
+			anth2oai = protocol.NewAnthropicToOpenAIStream(model)
+			chat2gem = protocol.NewChatToGeminiStream(model)
+		case clientKind == protocol.KindGemini && upKind == protocol.KindOpenAIResponses:
+			// Gemini ← Chat ← Responses
+			resp2oai = protocol.NewResponsesToOpenAIStream(model)
+			chat2gem = protocol.NewChatToGeminiStream(model)
+		case upKind == protocol.KindGemini && clientKind != protocol.KindGemini:
+			// Chat ← Gemini；Anthropic / Responses 客户端再接一级
+			gem2chat = protocol.NewGeminiToOpenAIStream(model)
+			switch clientKind {
+			case protocol.KindAnthropic:
+				oai2anth = protocol.NewOpenAIToAnthropicStream(model)
+			case protocol.KindOpenAIResponses:
+				chat2resp = protocol.NewChatToResponsesStreamWithToolBridge(model, bridge)
+			}
 		case protocol.IsOpenAIFamily(clientKind) && clientKind != protocol.KindOpenAIResponses && upKind == protocol.KindAnthropic:
 			// Chat ← Anthropic
 			anth2oai = protocol.NewAnthropicToOpenAIStream(model)
@@ -443,7 +478,10 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		errorEventSent   bool
 		lastDownstreamAt = time.Now()
 		usageBuf         bytes.Buffer
+		nonSSEText       bytes.Buffer // commit 前收到的非 SSE 文本（如 200 + JSON 错误体）
 		tokens           UsageTokens
+		// geminiFinished Gemini 上游已给出 finishReason：Gemini 流没有终止事件，此后 EOF 视为正常结束
+		geminiFinished bool
 	)
 	clientDone := clientCtx.Done()
 
@@ -483,7 +521,7 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 				result.ClientDisconnected = true
 				return err
 			}
-			if rt.sseFrameIsTerminal(f) {
+			if rt.sseFrameIsTerminal(f) || (clientKind == protocol.KindGemini && protocol.GeminiFrameIsTerminal(f)) {
 				result.DownstreamComplete = true
 			}
 		}
@@ -492,9 +530,44 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		return nil
 	}
 
+	// chatStage 两级转换的第二级：把第一级产出的 Chat 帧继续交给客户端协议转换器。
+	chatStage := func(frames [][]byte) [][]byte {
+		var next func(string) [][]byte
+		switch {
+		case chat2gem != nil:
+			next = chat2gem.FeedData
+		case gem2chat != nil && oai2anth != nil:
+			next = oai2anth.FeedData
+		case gem2chat != nil && chat2resp != nil:
+			next = chat2resp.FeedData
+		default:
+			return frames
+		}
+		var out [][]byte
+		for _, payload := range protocol.ChatSSEDataPayloads(frames) {
+			out = append(out, next(payload)...)
+		}
+		return out
+	}
+	// closeStage 关闭第二级转换器（没有第二级时为空）。
+	closeStage := func() [][]byte {
+		switch {
+		case chat2gem != nil:
+			return chat2gem.Close()
+		case gem2chat != nil && oai2anth != nil:
+			return oai2anth.Close()
+		case gem2chat != nil && chat2resp != nil:
+			return chat2resp.Close()
+		}
+		return nil
+	}
+
 	processEvent := func(lines []string) error {
 		if len(lines) == 0 {
 			return nil
+		}
+		if !result.Committed {
+			appendNonSSEText(&nonSSEText, lines)
 		}
 		eventName, data := rt.parseSSEEventLines(lines)
 		// 旁路 usage：累积原始 data
@@ -502,12 +575,19 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 			usageBuf.WriteString(data)
 			usageBuf.WriteByte('\n')
 			rt.mergeStreamUsage(&tokens, data, upKind)
+			if upKind == protocol.KindGemini && !geminiFinished && protocol.GeminiChunkFinished(data) {
+				geminiFinished = true
+			}
 		}
 
 		var frames [][]byte
 		switch {
+		case gem2chat != nil:
+			frames = chatStage(gem2chat.Feed(data))
+		case chat2gem != nil && anth2oai == nil && resp2oai == nil:
+			frames = chat2gem.FeedData(data)
 		case anth2oai != nil:
-			frames = anth2oai.Feed(eventName, data)
+			frames = chatStage(anth2oai.Feed(eventName, data))
 		case oai2anth != nil:
 			if !oai2anth.Started {
 				frames = append(frames, oai2anth.EnsureStarted()...)
@@ -516,7 +596,7 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		case resp2anth != nil:
 			frames = resp2anth.Feed(eventName, data)
 		case resp2oai != nil:
-			frames = resp2oai.Feed(eventName, data)
+			frames = chatStage(resp2oai.Feed(eventName, data))
 		case anth2resp != nil:
 			frames = anth2resp.Feed(eventName, data)
 		case chat2resp != nil:
@@ -554,14 +634,18 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 	closeConverters := func() {
 		var frames [][]byte
 		switch {
+		case gem2chat != nil:
+			frames = append(chatStage(gem2chat.Close()), closeStage()...)
+		case chat2gem != nil && anth2oai == nil && resp2oai == nil:
+			frames = chat2gem.Close()
 		case anth2oai != nil:
-			frames = anth2oai.Close()
+			frames = append(chatStage(anth2oai.Close()), closeStage()...)
 		case oai2anth != nil:
 			frames = oai2anth.Close()
 		case resp2anth != nil:
 			frames = resp2anth.Close()
 		case resp2oai != nil:
-			frames = resp2oai.Close()
+			frames = append(chatStage(resp2oai.Close()), closeStage()...)
 		case anth2resp != nil:
 			frames = anth2resp.Close()
 		case chat2resp != nil:
@@ -680,39 +764,28 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 				}
 				result.Body = append([]byte(nil), usageBuf.Bytes()...)
 				result.Tokens = rt.finalizeStreamTokens(tokens, result.Body, upKind)
+				// Gemini 流没有终止事件：已收到 finishReason 时 EOF 即上游正常结束（等同其它协议的终态事件），
+				// 补齐客户端协议的收尾帧后按成功收尾；客户端中途断开仍记 client。
+				if upKind == protocol.KindGemini && geminiFinished {
+					closeConverters()
+					rt.finalizeStreamClientDisconnect(&result)
+					return result
+				}
 				if !result.DownstreamComplete {
 					msg := "upstream stream closed before terminal event"
 					if !result.Committed {
-						result.Err = errors.New(msg)
+						if sawUpstreamData {
+							result.Err = errors.New(msg)
+						} else {
+							result.Body = append([]byte(nil), nonSSEText.Bytes()...)
+							result.Err = emptyUpstreamStreamError(nonSSEText.Bytes())
+						}
 						return result
 					}
 					if !result.ClientDisconnected {
 						sendTerminalError("stream_incomplete", msg)
 					}
 					result.StreamErr = errors.New(msg)
-					rt.finalizeStreamClientDisconnect(&result)
-					return result
-				}
-				if !result.Committed {
-					// 空流
-					result.Body = usageBuf.Bytes()
-					result.Tokens = rt.finalizeStreamTokens(tokens, result.Body, upKind)
-					// 仍写出转换收尾（可能只有 [DONE]）
-					closeConverters()
-					if !result.Committed {
-						// 无任何输出：视为成功空流，commit 空 SSE 结束
-						if err := rt.commitSSEHeaders(c, headers); err == nil {
-							result.Committed = true
-							if anth2oai == nil && oai2anth == nil && resp2anth == nil && resp2oai == nil && anth2resp == nil && chat2resp == nil {
-								doneFrame := []byte("data: [DONE]\n\n")
-								if _, werr := c.Writer.Write(doneFrame); werr == nil {
-									result.DownstreamComplete = true
-								}
-								rt.flushWriter(c)
-							}
-						}
-					}
-					result.Tokens = rt.finalizeStreamTokens(tokens, result.Body, upKind)
 					rt.finalizeStreamClientDisconnect(&result)
 					return result
 				}
@@ -750,7 +823,8 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 			if strings.TrimSpace(line) == "" {
 				// 完整 SSE event 结束。commit 前的纯注释/ping 不计入首字、不停首字计时器，
 				// 否则上游 :PING 会误取消 2s 首字超时，真实内容 7s 才到却无法顺延。
-				if !result.Committed && anth2oai == nil && oai2anth == nil && resp2anth == nil && resp2oai == nil && anth2resp == nil && chat2resp == nil && !rt.sseEventHasPayload(pendingLines) {
+				if !result.Committed && !rt.sseEventHasPayload(pendingLines) {
+					appendNonSSEText(&nonSSEText, pendingLines)
 					pendingLines = pendingLines[:0]
 					continue
 				}

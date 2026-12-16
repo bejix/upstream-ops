@@ -129,6 +129,18 @@ const notificationEventOptions: Array<{ id: string; label: string; events: Notif
       "subscription_expiring",
     ],
   },
+  {
+    id: "model_eval",
+    label: "模型测试",
+    events: [
+      "model_eval_failed",
+      "model_eval_recovered",
+      "model_eval_run_completed",
+      "model_eval_budget_exceeded",
+      "model_eval_review_pending",
+      "model_eval_fingerprint_mismatch",
+    ],
+  },
 ]
 
 const allNotificationEvents = Array.from(

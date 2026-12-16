@@ -1,7 +1,10 @@
-// Package protocol 实现 OpenAI Chat Completions / OpenAI Responses / Anthropic Messages 的协议解析与互转。
+// Package protocol 实现 OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Gemini generateContent 的协议解析与互转。
 package protocol
 
-import "strings"
+import (
+	"net/url"
+	"strings"
+)
 
 // Kind 协议种类。
 type Kind string
@@ -11,6 +14,7 @@ const (
 	KindOpenAIChat      Kind = "openai_chat"      // /v1/chat/completions · messages
 	KindOpenAIResponses Kind = "openai_responses" // /v1/responses · input
 	KindAnthropic       Kind = "anthropic"        // /v1/messages
+	KindGemini          Kind = "gemini"           // /v1beta/models/{model}:generateContent · contents
 	KindAuto            Kind = "auto"
 )
 
@@ -33,6 +37,8 @@ func NormalizeKind(k Kind) Kind {
 		return KindOpenAIResponses
 	case KindAnthropic:
 		return KindAnthropic
+	case KindGemini, "google":
+		return KindGemini
 	case KindAuto, "":
 		return KindAuto
 	default:
@@ -54,6 +60,12 @@ func PathFor(kind Kind, inboundPath string) string {
 	switch NormalizeKind(kind) {
 	case KindAnthropic:
 		return "/v1/messages"
+	case KindGemini:
+		// 没有模型名时只能给出前缀；转发路径用 UpstreamPath 按 (model, stream) 生成
+		if strings.HasPrefix(ip, "/v1beta/") {
+			return ip
+		}
+		return "/v1beta/models"
 	case KindOpenAIResponses:
 		// 保留 /v1/responses/* 子路径
 		if strings.HasPrefix(ip, "/v1/responses") {
@@ -80,6 +92,29 @@ func PathFor(kind Kind, inboundPath string) string {
 		}
 		return ip
 	}
+}
+
+// UpstreamPath 返回转发到上游的 path。Gemini 的 path 带模型名与方法，其它协议同 PathFor。
+func UpstreamPath(kind Kind, inboundPath, model string, stream bool) string {
+	if NormalizeKind(kind) == KindGemini && !isPassthroughPath(inboundPath) {
+		return GeminiGeneratePath(model, stream)
+	}
+	return PathFor(kind, inboundPath)
+}
+
+// GeminiGeneratePath 生成 Gemini 原生生成路径：
+// 非流式 /v1beta/models/{m}:generateContent；流式 /v1beta/models/{m}:streamGenerateContent?alt=sse。
+func GeminiGeneratePath(model string, stream bool) string {
+	m := url.PathEscape(GeminiModelID(model))
+	if stream {
+		return "/v1beta/models/" + m + ":streamGenerateContent?alt=sse"
+	}
+	return "/v1beta/models/" + m + ":generateContent"
+}
+
+// GeminiModelID 去掉 Gemini 资源名前缀 models/。
+func GeminiModelID(model string) string {
+	return strings.TrimPrefix(strings.TrimSpace(model), "models/")
 }
 
 func isPassthroughPath(p string) bool {
@@ -117,13 +152,14 @@ func isPassthroughPath(p string) bool {
 
 // ResolveUpstream 根据路由配置与模型名解析实际上游协议。
 //
-// routeProtocol: auto | openai | openai_chat | openai_responses | anthropic
-// inbound: 客户端协议（当前仅 chat 或 anthropic）
+// routeProtocol: auto | openai | openai_chat | openai_responses | anthropic | gemini
+// inbound: 客户端协议
 // model: 映射后的上游模型名
 //
 // auto 规则：
 //   - Claude 系模型 → anthropic
 //   - 否则跟随入站协议（chat 入站 → openai_chat，不会静默升到 responses）
+//   - Gemini 入站 → openai_chat（以 Chat 为中转）；auto 从不自动选 gemini，只有路由显式指定才走 Gemini 上游
 func ResolveUpstream(routeProtocol string, inbound Kind, model string) Kind {
 	p := strings.ToLower(strings.TrimSpace(routeProtocol))
 	switch p {
@@ -133,6 +169,8 @@ func ResolveUpstream(routeProtocol string, inbound Kind, model string) Kind {
 		return KindOpenAIResponses
 	case string(KindAnthropic):
 		return KindAnthropic
+	case string(KindGemini):
+		return KindGemini
 	}
 	// auto
 	if LooksLikeClaudeModel(model) {
@@ -142,7 +180,7 @@ func ResolveUpstream(routeProtocol string, inbound Kind, model string) Kind {
 	if in == KindOpenAIResponses {
 		return KindOpenAIResponses
 	}
-	if IsOpenAIFamily(in) || in == KindAuto {
+	if IsOpenAIFamily(in) || in == KindAuto || in == KindGemini {
 		return KindOpenAIChat
 	}
 	return in

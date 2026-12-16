@@ -133,8 +133,9 @@ func TestCalculateCost(t *testing.T) {
 func TestPricingCatalog_Grok45Fallback(t *testing.T) {
 	cat := NewPricingCatalog(nil)
 	p := cat.Resolve("grok-4.5")
-	// sub2api: $2 / $6 per MTok
-	if p.InputPricePerToken != 2e-6 || p.OutputPricePerToken != 6e-6 {
+	// models.dev xai: $2 / $6 / cached $0.30 per MTok，超过 200k 上下文整单翻倍
+	if p.InputPricePerToken != 2e-6 || p.OutputPricePerToken != 6e-6 || p.CacheReadPricePerToken != 0.3e-6 ||
+		p.Source != "models.dev:xai/grok-4.5" || len(p.ContextTiers) != 1 || p.ContextTiers[0].AboveInputTokens != 200000 {
 		t.Fatalf("grok-4.5 pricing = %+v", p)
 	}
 	cost := CalculateCost(p, UsageTokens{InputTokens: 2693, OutputTokens: 49}, 0.05, 0.05)
@@ -170,9 +171,9 @@ func TestPricingCatalog_DeepSeekModule(t *testing.T) {
 			t.Fatalf("expected price for %s, got %+v", name, p)
 		}
 	}
-	// 带前缀 / 变体后缀走家族回退
+	// 带前缀 / 变体后缀走家族回退，主型号价格以 models.dev 为准
 	p := cat.Resolve("deepseek/deepseek-v4-flash-experimental")
-	if p.InputPricePerToken != 1.4e-7 || p.OutputPricePerToken != 2.8e-7 {
+	if p.InputPricePerToken != 1.5e-7 || p.OutputPricePerToken != 6e-7 || p.Source != "models.dev:deepseek/deepseek-v4-flash" {
 		t.Fatalf("v4-flash family fallback = %+v", p)
 	}
 	// 列表可见 deepseek 条目

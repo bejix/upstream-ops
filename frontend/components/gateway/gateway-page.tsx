@@ -1196,6 +1196,10 @@ export function GatewayPage() {
       output_mtok: perTokenToMTok(p.output_price_per_token),
       cache_create_mtok: perTokenToMTok(p.cache_creation_price_per_token),
       cache_read_mtok: perTokenToMTok(p.cache_read_price_per_token),
+      cache_create_1h_mtok: perTokenToMTok(p.cache_creation_1h_price_per_token ?? 0),
+      cache_create_12h_mtok: perTokenToMTok(p.cache_creation_12h_price_per_token ?? 0),
+      reasoning_mtok: perTokenToMTok(p.reasoning_price_per_token ?? 0),
+      reasoning_effort_multipliers: p.reasoning_effort_multipliers_json ?? "",
       per_request_price: String(p.per_request_price ?? 0),
       pricing_tiers: parsePriceTiers(p.pricing_tiers_json),
       image_price_1k: String(p.image_price_1k ?? 0),
@@ -1375,6 +1379,10 @@ export function GatewayPage() {
           output_price_per_token: mTokToPerToken(priceForm.output_mtok),
           cache_creation_price_per_token: mTokToPerToken(priceForm.cache_create_mtok),
           cache_read_price_per_token: mTokToPerToken(priceForm.cache_read_mtok),
+          cache_creation_1h_price_per_token: mTokToPerToken(priceForm.cache_create_1h_mtok),
+          cache_creation_12h_price_per_token: mTokToPerToken(priceForm.cache_create_12h_mtok),
+          reasoning_price_per_token: mTokToPerToken(priceForm.reasoning_mtok),
+          reasoning_effort_multipliers_json: priceForm.reasoning_effort_multipliers.trim(),
           per_request_price: Number(priceForm.per_request_price) || 0,
           pricing_tiers_json: serializePriceTiers(priceForm.pricing_tiers),
           image_price_1k: Number(priceForm.image_price_1k) || 0,
@@ -1463,6 +1471,10 @@ export function GatewayPage() {
               "/v1/responses",
               "/v1/messages",
               "/v1/models",
+              "/v1beta/models/{model}:generateContent",
+              "/v1beta/models/{model}:streamGenerateContent",
+              "/v1beta/models/{model}:countTokens",
+              "/v1beta/models",
             ].map((path) => (
               <code
                 key={path}

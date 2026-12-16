@@ -35,6 +35,8 @@ func (rt *Runtime) applySystemPrompt(group *storage.GatewayGroup, key *storage.G
 		inject = injectResponsesSystemPrompt
 	case normalizedKind == protocol.KindAnthropic && (path == "/v1/messages" || path == "/v1/messages/count_tokens"):
 		inject = injectAnthropicSystemPrompt
+	case normalizedKind == protocol.KindGemini && isGeminiModelActionPath(path):
+		inject = injectGeminiSystemPrompt
 	default:
 		return body, nil
 	}
@@ -215,6 +217,9 @@ func requestHasSystemPrompt(body []byte, kind protocol.Kind) (bool, error) {
 				}
 			}
 		}
+	case protocol.KindGemini:
+		_, raw := geminiSystemInstructionField(request)
+		return geminiSystemInstructionHasText(raw), nil
 	case protocol.KindAnthropic:
 		raw, ok := request["system"]
 		if !ok || string(raw) == "null" {
@@ -361,6 +366,81 @@ func injectAnthropicSystemPrompt(body []byte, prompt string, override bool) ([]b
 	part, _ := json.Marshal(map[string]any{"type": "text", "text": prompt})
 	parts = append([]json.RawMessage{part}, parts...)
 	request["system"], _ = json.Marshal(parts)
+	return json.Marshal(request)
+}
+
+// isGeminiModelActionPath Gemini 生成 / 计数端点：/v1beta/models/{model}:generateContent 等。
+func isGeminiModelActionPath(path string) bool {
+	if !strings.HasPrefix(path, "/v1beta/models/") {
+		return false
+	}
+	for _, suffix := range []string{":generateContent", ":streamGenerateContent", ":countTokens"} {
+		if strings.HasSuffix(path, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// geminiSystemInstructionField 取 systemInstruction（REST 也接受 snake_case）。
+func geminiSystemInstructionField(request map[string]json.RawMessage) (string, json.RawMessage) {
+	for _, k := range []string{"systemInstruction", "system_instruction"} {
+		if raw, ok := request[k]; ok && string(raw) != "null" {
+			return k, raw
+		}
+	}
+	return "", nil
+}
+
+func geminiSystemInstructionHasText(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var instruction struct {
+		Parts []struct {
+			Text string `json:"text"`
+		} `json:"parts"`
+	}
+	if json.Unmarshal(raw, &instruction) != nil {
+		return true
+	}
+	for _, p := range instruction.Parts {
+		if strings.TrimSpace(p.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func injectGeminiSystemPrompt(body []byte, prompt string, override bool) ([]byte, error) {
+	request, err := decodePromptRequest(body)
+	if err != nil {
+		return nil, err
+	}
+	key, raw := geminiSystemInstructionField(request)
+	if key == "" {
+		key = "systemInstruction"
+	}
+	if !geminiSystemInstructionHasText(raw) {
+		request[key], _ = json.Marshal(map[string]any{"parts": []any{map[string]any{"text": prompt}}})
+		return json.Marshal(request)
+	}
+	if !override {
+		return body, nil
+	}
+	var instruction map[string]json.RawMessage
+	if json.Unmarshal(raw, &instruction) != nil || instruction == nil {
+		return nil, errors.New("invalid systemInstruction")
+	}
+	var parts []json.RawMessage
+	if p, ok := instruction["parts"]; ok && string(p) != "null" {
+		if json.Unmarshal(p, &parts) != nil {
+			return nil, errors.New("invalid systemInstruction parts")
+		}
+	}
+	part, _ := json.Marshal(map[string]any{"text": prompt})
+	instruction["parts"], _ = json.Marshal(append([]json.RawMessage{part}, parts...))
+	request[key], _ = json.Marshal(instruction)
 	return json.Marshal(request)
 }
 

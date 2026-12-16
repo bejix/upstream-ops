@@ -161,10 +161,13 @@ func OpenAIToAnthropicRequest(body []byte, model string, stream bool) ([]byte, e
 	}
 
 	// reasoning_effort → thinking (best effort)
-	if effort, ok := in["reasoning_effort"].(string); ok && effort != "" {
-		out["thinking"] = map[string]any{
-			"type":          "enabled",
-			"budget_tokens": effortToBudget(effort),
+	if effort, ok := in["reasoning_effort"].(string); ok {
+		if budget, ok := IntentFromLevel(effort).AnthropicBudget(maxTokens); ok {
+			out["thinking"] = map[string]any{
+				"type":          "enabled",
+				"budget_tokens": budget,
+			}
+			deleteAnthropicSamplingForThinking(out)
 		}
 	}
 
@@ -435,19 +438,6 @@ func convertToolChoiceOpenAIToAnthropic(tc any) any {
 		}
 	}
 	return map[string]any{"type": "auto"}
-}
-
-func effortToBudget(effort string) int {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "low", "minimal":
-		return 1024
-	case "medium":
-		return 8192
-	case "high", "xhigh", "max":
-		return 32000
-	default:
-		return 8192
-	}
 }
 
 func normalizeStop(v any) []string {
