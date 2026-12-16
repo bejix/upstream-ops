@@ -62,6 +62,7 @@ import {
   KeyFormDialog,
   ModelSyncResultDialog,
   ModelTestDialog,
+  RouteKeyBindingDialog,
   RoutePauseErrorDialog,
 } from "./gateway-dialogs"
 import {
@@ -184,6 +185,7 @@ export function GatewayPage() {
   >([])
   /** 路由临时暂停错误详情弹窗 */
   const [pauseErrorRoute, setPauseErrorRoute] = useState<Partial<GatewayRoute> | null>(null)
+  const [rebindRoute, setRebindRoute] = useState<Partial<GatewayRoute> | null>(null)
   const modelTestTargetRef = useRef<GatewayModelListItem | null>(null)
   modelTestTargetRef.current = modelTestTarget
   const modelTestOpenRef = useRef(false)
@@ -1626,6 +1628,7 @@ export function GatewayPage() {
                         onLoadProviderOptions={() => void loadProviderOptions()}
                         onSaveRoutes={() => void saveRoutes()}
                         onEnsureKeys={() => void ensureKeys()}
+                        onRebindKey={setRebindRoute}
                         onClearRoutePause={(id) => void clearRoutePause(id)}
                         onShowPauseError={setPauseErrorRoute}
                       />
@@ -1759,6 +1762,16 @@ export function GatewayPage() {
         pauseErrorRoute={pauseErrorRoute}
         onClose={() => setPauseErrorRoute(null)}
         onClearPause={(id) => void clearRoutePause(id)}
+      />
+
+      <RouteKeyBindingDialog
+        route={rebindRoute}
+        onClose={() => setRebindRoute(null)}
+        onBound={(updated) =>
+          setRouteDrafts((prev) =>
+            prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)),
+          )
+        }
       />
 
       <EnsureKeysResultDialog
